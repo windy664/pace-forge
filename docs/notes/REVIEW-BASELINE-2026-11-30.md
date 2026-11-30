@@ -47,8 +47,9 @@ rrid 1371568189 = 11-21 那条），是手动跑的；它跑的是 `ru41.15`（2
 - 容器 env 里**没有** `PACE_IGNORE_CHEAT_FLAG`
 
 ⇒ 账号带 3 条违规标记时，提交前的 ❼.4 闸门直接拦下。
-实测记录：`campusrun.submit` 里 11-27 07:35、11-27 07:58 两次的 error 都是
-「服务端已把当前账号标记为违规…先处理，别继续提交」。
+实测：`campusrun.submit` 里 11-27 07:35、11-27 07:58 两次的 error 都是
+「服务端已把当前账号标记为违规…先处理，别继续提交」；
+平台 cheatlist 的 `self` 现在是 `{"count":3,...,"uid":17846942}` ⇒ 闸门此刻会拦。
 
 ⇒ **要拿到 B 档样本，必须显式开 `PACE_IGNORE_CHEAT_FLAG=1`**（容器 env 或 config.toml）。
 这个开关是 `fcdd126 11-27 21:45` 加的，当时实测过：「账号带 3 条标记提交，
@@ -78,6 +79,25 @@ curl -s -X POST http://127.0.0.1:9999/api/raw \
 ```
 
 ⇒ 真正的记录在 `data.data` 里（外层还有一层 `data`）。
+
+### ⚠️ 查 cheatlist 的正确姿势（漏 unid 会拿到**假清白**）
+
+```bash
+# body 必须带 unid，host 必须是 discovery —— 两个都错就查不到自己
+curl -s -X POST http://127.0.0.1:9999/api/raw \
+  -H "X-Pace-Token: <token>" -H "Content-Type: application/json" \
+  -d '{"path":"/api/v78/cheat/cheatlist","body":{"pageNum":1,"pageSize":20,"unid":"<unid>"},"host":"discovery"}'
+```
+
+⚠️ **漏了 `unid` 或把 host 写成 `run` ⇒ 服务端认不出用户 ⇒ `self: null` ⇒ 看起来"干净"。**
+实测：漏 `unid` + host=run 时返回 `{"self":null,"list":[]}`；补上 `unid=47201` + host=discovery
+后返回 `{"campusId":"2640*****01","count":3,...,"name":"蔡承峰","uid":17846942}`。
+
+⇒ **这个「假清白」比真的清白更危险**：照着它判断会以为账号没问题。
+判据看 `src/api/cheat.rs`：`self` 明确是 null 才算 `NoRecord`；**字段缺失算 `Unknown`**
+（「不等于清白」）。
+
+### 记录逐条裁定结果
 
 | rrid | 日期 | status/isCheat | reasonList |
 |---|---|---|---|
