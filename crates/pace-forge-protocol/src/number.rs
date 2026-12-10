@@ -1,3 +1,16 @@
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "浮点取整与窄化发生在坐标、像素和桶下标上，输入已由 1e4 级尺寸与 ±180° 坐标界定"
+)]
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::float_cmp,
+    reason = "比较的是同一算式两条路径的结果，不是浮点近似判断"
+)]
+
 //! 数字类型转换：每一处都把「坏值怎么办」写在名字或返回值上。
 //!
 //! 约定：
@@ -8,6 +21,7 @@
 //!   换成会失败的转换只会把控制流搅乱。新增外部数据的转换不要再用 `as`。
 
 /// `f64` → [`i64`]：`None` 表示 NaN、无穷或超出范围。
+#[must_use]
 pub fn f64_to_i64(x: f64) -> Option<i64> {
     // `as` saturates and maps NaN to 0, so a round trip proves the value survived.
     let n = x as i64;
@@ -15,43 +29,51 @@ pub fn f64_to_i64(x: f64) -> Option<i64> {
 }
 
 /// `f64` → [`i64`]：向零截断（原来写成 `as i64` 的地方用它），NaN 或越界是 `None`。
+#[must_use]
 pub fn trunc_to_i64(x: f64) -> Option<i64> {
     (x.is_finite() && (-9_007_199_254_740_992.0..9_007_199_254_740_992.0).contains(&x))
         .then_some(x as i64)
 }
 
 /// 先四舍五入再转 [`i64`]；`None` 的含义同 [`f64_to_i64`]。
+#[must_use]
 pub fn round_to_i64(x: f64) -> Option<i64> {
     f64_to_i64(x.round())
 }
 
 /// `f64` → [`usize`]：负数、NaN、小数部分都是 `None`（不悄悄截断）。
+#[must_use]
 pub fn f64_to_usize(x: f64) -> Option<usize> {
     let n = f64_to_i64(x)?;
     usize::try_from(n).ok()
 }
 
 /// `i64` → [`i32`]：超出范围是 `None`。
+#[must_use]
 pub fn i64_to_i32(x: i64) -> Option<i32> {
     i32::try_from(x).ok()
 }
 
 /// `i64` → [`u8`]：负数或大于 255 是 `None`。
+#[must_use]
 pub fn i64_to_u8(x: i64) -> Option<u8> {
     u8::try_from(x).ok()
 }
 
 /// `i64` → [`u32`]：负数是 `None`。
+#[must_use]
 pub fn i64_to_u32(x: i64) -> Option<u32> {
     u32::try_from(x).ok()
 }
 
 /// `i64` → [`u64`]：负数是 `None`。
+#[must_use]
 pub fn i64_to_u64(x: i64) -> Option<u64> {
     u64::try_from(x).ok()
 }
 
 /// `i64` → [`usize`]：负数是 `None`。
+#[must_use]
 pub fn i64_to_usize(x: i64) -> Option<usize> {
     usize::try_from(x).ok()
 }
@@ -59,16 +81,19 @@ pub fn i64_to_usize(x: i64) -> Option<usize> {
 /// `u128`（例如 `Duration::as_millis()`）→ [`i64`]，超过 [`i64::MAX`] 就钉在上限。
 ///
 /// 用于「只可能因为时钟离谱才溢出」的地方：饱和比失败更合适。
+#[must_use]
 pub fn u128_to_i64_saturating(x: u128) -> i64 {
     i64::try_from(x).unwrap_or(i64::MAX)
 }
 
 /// `u128` → [`u64`]，超过 [`u64::MAX`] 就钉在上限（例如 `Duration::as_millis()`）。
+#[must_use]
 pub fn u128_to_u64_saturating(x: u128) -> u64 {
     u64::try_from(x).unwrap_or(u64::MAX)
 }
 
 /// `u64` → [`i64`]：超过 [`i64::MAX`] 是 `None`。
+#[must_use]
 pub fn u64_to_i64(x: u64) -> Option<i64> {
     i64::try_from(x).ok()
 }

@@ -1,3 +1,16 @@
+#![allow(
+    clippy::doc_markdown,
+    reason = "文档里这些是专有名词和路径，加反引号会把正文切碎"
+)]
+#![allow(
+    clippy::items_after_statements,
+    reason = "局部 use 只服务于紧邻的几行，提到顶部会让可信范围变大"
+)]
+#![allow(
+    clippy::manual_string_new,
+    reason = "String::new() 与空字面量等价，保留既有写法"
+)]
+
 //! 多账号管理：存盘、加密、会话隔离。
 //!
 //! 运动世界校园有**单设备登录限制**（错误码 `10121`）：同一账号在别处登录会把
@@ -59,11 +72,13 @@ fn default_true() -> bool {
 
 impl Account {
     /// 是否已登录。
+    #[must_use]
     pub fn logged_in(&self) -> bool {
         !self.token.is_empty() && !self.uid.is_empty()
     }
 
     /// 展示名。
+    #[must_use]
     pub fn label(&self) -> String {
         if !self.name.is_empty() {
             return self.name.clone();
@@ -75,6 +90,7 @@ impl Account {
     }
 
     /// 距离上次提交过了多少秒。
+    #[must_use]
     pub fn since_submit_sec(&self, now_ms: i64) -> i64 {
         if self.last_submit_ms <= 0 {
             return i64::MAX / 1000;
@@ -84,6 +100,7 @@ impl Account {
 }
 
 /// 手机号脱敏：138****8888。
+#[must_use]
 pub fn mask_phone(p: &str) -> String {
     let c: Vec<char> = p.chars().collect();
     if c.len() < 7 {
@@ -111,6 +128,7 @@ impl Book {
     /// 库的密钥指纹与当前机器不一致（换机器 / 主机名变了 / 容器重建）。
     ///
     /// 老库没有指纹，返回 `false`——不能把「没有记录」当成「不匹配」。
+    #[must_use]
     pub fn key_mismatch(&self) -> bool {
         match &self.key_id {
             Some(id) => id != &key_id(),
@@ -119,6 +137,7 @@ impl Book {
     }
 
     /// 按 id 查账号。
+    #[must_use]
     pub fn get(&self, id: &str) -> Option<&Account> {
         self.accounts.iter().find(|a| a.id == id)
     }
@@ -129,6 +148,7 @@ impl Book {
     }
 
     /// 按手机号找（登录前还不知道 uid）。
+    #[must_use]
     pub fn by_username(&self, username: &str) -> Option<&Account> {
         self.accounts.iter().find(|a| a.username == username)
     }
@@ -169,6 +189,7 @@ impl Book {
     }
 
     /// 已启用且已登录的账号，可以直接拿去跑。
+    #[must_use]
     pub fn ready(&self) -> Vec<&Account> {
         self.accounts
             .iter()
@@ -224,8 +245,7 @@ fn pick_host(
 /// 会让老用户下次登录报「密码解密失败（可能换了机器）」。
 fn legacy_machine_key() -> [u8; 16] {
     let host = std::fs::read_to_string("/etc/hostname")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "unknown".into());
+        .map_or_else(|_| "unknown".into(), |s| s.trim().to_string());
     let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
     derive_key(&host, &user)
 }
@@ -246,6 +266,7 @@ fn derive_key(host: &str, user: &str) -> [u8; 16] {
 ///
 /// 落进 `accounts.json`。作用是区分「换了机器 / 主机名变了」和「文件坏了」：
 /// 密钥变了时解密失败是预期行为，提示措辞应该不一样。
+#[must_use]
 pub fn key_id() -> String {
     let key = machine_key();
     let mut h = Sha256::new();
@@ -276,18 +297,23 @@ const PW_V2_PREFIX: &str = "v2:";
 /// 格式：`v2:` + base64( salt[16] || iv[16] || AES-128-CBC(PKCS#7)(明文) )。
 /// 盐和 IV 每条都重新随机，因此**同一密码每次密文都不同**，从 `accounts.json`
 /// 看不出哪些账号用了相同密码。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn seal_password(plain: &str) -> Result<String, Error> {
-    use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+    use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
     type Enc = cbc::Encryptor<aes::Aes128>;
 
-    use rand::Rng;
+    use rand::RngExt;
     let mut rng = rand::rng();
     let mut salt = [0u8; 16];
     let mut iv = [0u8; 16];
     rng.fill(&mut salt);
     rng.fill(&mut iv);
     let key = derive_key_v2(&salt);
-    let ct = Enc::new(&key.into(), &iv.into()).encrypt_padded_vec_mut::<Pkcs7>(plain.as_bytes());
+    let ct = Enc::new(&key.into(), &iv.into()).encrypt_padded_vec::<Pkcs7>(plain.as_bytes());
 
     let mut blob = Vec::with_capacity(32 + ct.len());
     blob.extend_from_slice(&salt);
@@ -304,8 +330,13 @@ pub fn seal_password(plain: &str) -> Result<String, Error> {
 ///
 /// 先按当前机器密钥解；解不开再退回旧派生方式——旧版写在盘上的库是用
 /// 旧 key 加的密，不兜这一层，换 key 当天老用户就登不进去。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn open_password(enc: &str) -> Result<String, Error> {
-    use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+    use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
     type Dec = cbc::Decryptor<aes::Aes128>;
 
     use base64::Engine;
@@ -329,7 +360,7 @@ pub fn open_password(enc: &str) -> Result<String, Error> {
         let ct = &raw[32..];
         let key = derive_key_v2(salt);
         let dec = Dec::new(&key.into(), &iv.into());
-        return match dec.decrypt_padded_vec_mut::<Pkcs7>(ct) {
+        return match dec.decrypt_padded_vec::<Pkcs7>(ct) {
             Ok(pt) => {
                 String::from_utf8(pt).map_err(|e| ErrorKind::client(format!("密码不是 UTF-8: {e}")))
             }
@@ -344,7 +375,7 @@ pub fn open_password(enc: &str) -> Result<String, Error> {
     let mut last = String::new();
     for key in [machine_key(), legacy_machine_key()] {
         let dec = Dec::new(&key.into(), &iv.into());
-        match dec.decrypt_padded_vec_mut::<Pkcs7>(&raw) {
+        match dec.decrypt_padded_vec::<Pkcs7>(&raw) {
             Ok(pt) => match String::from_utf8(pt) {
                 Ok(s) => return Ok(s),
                 Err(e) => last = format!("密码不是 UTF-8: {e}"),
@@ -355,9 +386,30 @@ pub fn open_password(enc: &str) -> Result<String, Error> {
     Err(ErrorKind::client(last))
 }
 
+/// 读时迁移：把仍停在 v1（全零 IV + 机器密钥、确定性密文）的条目重加密成 v2。
+///
+/// 返回升级条数。解密失败的条目原样保留（换机等场景），不阻断登录；
+/// 调用方在返回 >0 时落盘一次。v2 条目不动，因此迁移完成后不再产生写入。
+pub fn upgrade_legacy_passwords(book: &mut Book) -> usize {
+    let mut upgraded = 0;
+    for a in &mut book.accounts {
+        if a.password_enc.is_empty() || a.password_enc.starts_with(PW_V2_PREFIX) {
+            continue;
+        }
+        if let Ok(plain) = open_password(&a.password_enc)
+            && let Ok(enc) = seal_password(&plain)
+        {
+            a.password_enc = enc;
+            upgraded += 1;
+        }
+    }
+    upgraded
+}
+
 /// 读账号库。文件不存在返回空库（不是错误）。
 ///
 /// 读路径**不建目录**：目录不存在就是「没存过账号」，直接返回空库。
+#[must_use]
 pub fn load() -> Book {
     // 设了 PACE_FORGE_DATA_DIR 就整个跟着走，否则「账号库在旧目录、新数据在新目录」
     if let Some(dir) = crate::api::session::data_dir_override() {
@@ -400,6 +452,11 @@ pub(crate) fn load_in_dir(dir: &Path) -> Book {
 ///
 /// 目录创建走 [`ensure_dir`]，文件写入走 [`write_file_private`]（0600）——
 /// 与 `session.json` 用的是同一套原语，不再各写一遍。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn save(book: &Book) -> Result<(), Error> {
     if let Some(dir) = crate::api::session::data_dir_override() {
         return save_in_dir(&dir, book);
@@ -434,6 +491,11 @@ pub(crate) fn save_in_dir(dir: &Path, book: &Book) -> Result<(), Error> {
 }
 
 /// 清掉本地所有账号的 token 并落盘。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn clear_tokens() -> Result<usize, Error> {
     clear_tokens_in(&home_dir())
 }
@@ -621,16 +683,60 @@ mod tests {
     /// 用旧派生方式加密的库必须还能读：老用户盘上就是这种密文。
     #[test]
     fn still_opens_ciphertext_sealed_with_legacy_key() {
-        use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+        use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
         type Enc = cbc::Encryptor<aes::Aes128>;
         use base64::Engine;
 
         let key = legacy_machine_key();
         let enc = Enc::new(&key.into(), &[0u8; 16].into());
-        let ct = enc.encrypt_padded_vec_mut::<Pkcs7>(b"pw");
+        let ct = enc.encrypt_padded_vec::<Pkcs7>(b"pw");
         let b64 = base64::engine::general_purpose::STANDARD.encode(ct);
 
         assert_eq!(open_password(&b64).unwrap(), "pw");
+    }
+
+    /// 读时迁移：v1 条目升级成 v2 且仍可解；v2 与空密码不动；二次调用零写入。
+    #[test]
+    fn upgrade_legacy_passwords_reseals_v1_only() {
+        use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
+        type Enc = cbc::Encryptor<aes::Aes128>;
+        use base64::Engine;
+
+        let enc = Enc::new(&machine_key().into(), &[0u8; 16].into());
+        let v1 = base64::engine::general_purpose::STANDARD
+            .encode(enc.encrypt_padded_vec::<Pkcs7>(b"old-pw"));
+        let v2 = seal_password("kept-pw").unwrap();
+
+        let mut book = Book::default();
+        book.accounts.push(Account {
+            id: "a".into(),
+            username: "u1".into(),
+            password_enc: v1,
+            ..Default::default()
+        });
+        book.accounts.push(Account {
+            id: "b".into(),
+            username: "u2".into(),
+            password_enc: v2.clone(),
+            ..Default::default()
+        });
+        book.accounts.push(Account {
+            id: "c".into(),
+            username: "u3".into(),
+            password_enc: String::new(),
+            ..Default::default()
+        });
+
+        assert_eq!(upgrade_legacy_passwords(&mut book), 1);
+        assert!(book.accounts[0].password_enc.starts_with(PW_V2_PREFIX));
+        assert_eq!(
+            open_password(&book.accounts[0].password_enc).unwrap(),
+            "old-pw"
+        );
+        assert_eq!(book.accounts[1].password_enc, v2);
+        assert_eq!(book.accounts[2].password_enc, "");
+        // 迁移完成后不再产生写入。
+        assert_eq!(upgrade_legacy_passwords(&mut book), 0);
     }
 
     /// Windows 上没有 /etc/hostname、也没有 USER，两个取源都会失败。

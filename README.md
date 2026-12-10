@@ -54,7 +54,7 @@ pace-forge run-free 2 12        # 命令行：跑 2 公里 / 12 分钟，按户�
   移除不影响签名；OBS 明细的 `fixed_point_json` 仍发 envelope（内层空数组）
 - 轨迹绕锚点自由生成，不做围栏内缩、不吸附打卡点
 
-依据是 neko（NekoSportsWorldTool）的实测：`sportType=4` 是自由跑、`6` 是户外跑，
+依据是 neko（NekoSportsWorldTool，署名与许可见 [THIRD-PARTY.md](THIRD-PARTY.md)）的实测：`sportType=4` 是自由跑、`6` 是户外跑，
 策略走 `runMode=2`（无时段限制、`geoFence=null`）；`2`/`5` 服务端拒「uid 不存在」，
 `3` 有特殊的 `roomId` 签名规则。
 
@@ -74,7 +74,7 @@ pace-forge run-free 2 12        # 命令行：跑 2 公里 / 12 分钟，按户�
 | ⑨ 上传明细 | OBS 对象存储 |
 | ⑩ 提交成绩 | `runnings/save/record` |
 
-Web 界面默认 `:9999`（`pace-forge web 0.0.0.0:9999`）：登录、记录列表、轨迹地图、模式切换、自检结果实时显示。
+Web 界面默认 `127.0.0.1:9999`（仅本机）：登录、记录列表、轨迹地图、模式切换、自检结果实时显示。要对局域网开放须显式 `pace-forge web 0.0.0.0:9999` 并设置 `PACE_FORGE_TOKEN`——不设口令时控制台强制只接受本机请求。
 
 ## 为什么这个能过
 
@@ -356,8 +356,8 @@ Web 界面走 `GET /api/cheat`。四种状态分得很清楚：
 
 | 闸门 | 查什么 | 不通过时 |
 |---|---|---|
-| **违规名单** | `v78/cheat/cheatlist` 的 `self` | 已标记就停：继续提交只会往名单里再加一条 |
-| **跑步冻结** | `policy.freezeRunTime` | 冻结期拒绝，并报剩余秒数（App 里开始按钮是倒计时的） |
+| **违规名单** | `v78/cheat/cheatlist` 的 `self` | 已标记就停：继续提交只会往名单里再加一条。确认是旧轨迹且形状已修好，才显式开 `run.ignore_cheat_flag`（`PACE_IGNORE_CHEAT_FLAG=1`） |
+| **跑步冻结** | `policy.freezeRunTime` | 冻结期拒绝，并报剩余秒数（App 里开始按钮是倒计时的）。字段没下发只报「未知」，不拦 |
 | **日上限** | 今日累计 + 本次 > 服务端 `dayGoal`（实测某校 3000m） | 直接拦。`PACE_IGNORE_DAILY_LIMIT=1` 可硬跑 |
 | **有效时段** | `getHistoryConfig` 的 `randomValidTimes` | 窗口外拒绝（服务端会回 11016） |
 
@@ -841,7 +841,14 @@ cargo test
 
 ## 许可
 
-MIT
+本仓库整体以 MIT 发布，**例外**是下面四个文件——它们衍生自 NekoSportsWorldTool（CC BY-NC 4.0），按该许可分发，禁止商业使用：
+
+- `src/api/gt4.rs`
+- `src/api/gt4image.rs`
+- `src/api/cheat.rs`
+- `src/api/guard.rs`
+
+含这些文件的二进制包同样受非商业约束。参考范围与许可全文见 [THIRD-PARTY.md](THIRD-PARTY.md) 与 `THIRD-PARTY-LICENSES/`。若要纯 MIT 分发，需要先把这四个文件重写。
 
 ## 免责声明
 
@@ -900,6 +907,7 @@ pace-forge 是一个**非官方客户端实现**，用于学习移动端通信�
 
 - 数据根目录：Windows 优先使用 `HOME`，未设置时使用 `USERPROFILE`，两者都不可用时回退到系统临时目录；Linux 使用 `HOME`，未设置时回退到系统临时目录。
 - 账号库和当前会话保存在数据根目录下的 `.pace-forge/accounts.json` 与 `.pace-forge/session.json`；密码经 AES 加密，`uid`、登录令牌等字段以未加密的 JSON 保存在本机。设备标识文件保存在数据根目录下的 `.pace-forge-device-id-<hash>`。请妥善保护这些文件及其备份。
+  威胁模型说明：密码加密的密钥由本机标识（machine-id/hostname + 用户名）派生，作用是**跨机器绑定**（换机后旧密文解不开），不是对抗本机攻击者的保密手段；真正的边界是文件权限（unix 600）与仅本机访问的控制台。旧版 v1 密文（全零 IV、确定性）会在下次登录/启动控制台时自动升级为随机 salt+IV 的 v2。
 - 所有请求由本机直接发往官方域名，无中间服务器
 - 无遥测、无统计上报、无远程控制，作者无法获知使用情况
 

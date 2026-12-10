@@ -1,3 +1,24 @@
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "浮点取整与窄化发生在坐标、像素和桶下标上，输入已由 1e4 级尺寸与 ±180° 坐标界定"
+)]
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "先转无符号的都是长度、计数与时间差，负数在此前已过滤"
+)]
+#![allow(
+    clippy::many_single_char_names,
+    reason = "这里就是数学公式，单字母是行内记号"
+)]
+#![allow(
+    clippy::missing_panics_doc,
+    reason = "panic 只发生在内部不变量被破坏时，公开入口正常输入走不到"
+)]
+
 //! 标准田径场几何。
 //!
 //! 校园跑步最常见的场景就是操场绕圈。用通用闭环（正多边形）画出来的轨迹
@@ -44,15 +65,17 @@ pub const MIN_LANE: u8 = 1;
 pub const MAX_LANE: u8 = 8;
 
 /// 第 `lane` 道的弯道半径（米）；超出 1..=8 会夹回边界。
+#[must_use]
 pub fn lane_radius(lane: u8) -> f64 {
     // 标准跑道只有 1~8 道。之前用 lane.max(1) 兜底，第 9 道会被外推成
     // 一条不存在的跑道（单圈 461 m），第 0 道静默变成第 1 道。
     let lane = lane.clamp(MIN_LANE, MAX_LANE);
-    let l = lane as f64;
+    let l = f64::from(lane);
     spec::INNER_RADIUS + 0.30 + spec::LANE_WIDTH * (l - 1.0)
 }
 
 /// 该道次跑一圈的实际距离。
+#[must_use]
 pub fn lap_length(lane: u8) -> f64 {
     let r = lane_radius(lane);
     2.0 * spec::STRAIGHT + 2.0 * std::f64::consts::PI * r
@@ -73,6 +96,7 @@ pub struct StadiumSpec {
 
 impl StadiumSpec {
     /// 以场地中心建规格，默认第 1 道、东西向。
+    #[must_use]
     pub fn new(lat: f64, lng: f64) -> Self {
         Self {
             center_lat: lat,
@@ -83,12 +107,14 @@ impl StadiumSpec {
     }
 
     /// 设道次（夹到 1..=8）。
+    #[must_use]
     pub fn with_lane(mut self, lane: u8) -> Self {
         self.lane = lane.clamp(1, 8);
         self
     }
 
     /// 设直道走向（弧度）。
+    #[must_use]
     pub fn with_heading(mut self, rad: f64) -> Self {
         self.heading_rad = rad;
         self
@@ -99,6 +125,7 @@ impl StadiumSpec {
 ///
 /// 参数化顺序：从右侧直道起点逆时针（田径比赛方向是逆时针）。
 /// 一个周期 = 直道(84.39) → 弯道(πr) → 直道(84.39) → 弯道(πr)。
+#[must_use]
 pub fn point_at(s: f64, radius: f64, heading: f64) -> (f64, f64) {
     let half_straight = spec::STRAIGHT / 2.0;
     let curve = std::f64::consts::PI * radius;
@@ -134,6 +161,7 @@ pub fn point_at(s: f64, radius: f64, heading: f64) -> (f64, f64) {
 
 /// 任意尺寸跑道中心线取点（直道长与半径都可变）。
 /// 真实校园操场常见 ~280m（直道 ~55m、半径 ~26m），不是国际标准 400m。
+#[must_use]
 pub fn point_at_dim(s: f64, straight: f64, radius: f64, heading: f64) -> (f64, f64) {
     use std::f64::consts::{FRAC_PI_2, PI};
     let half = straight / 2.0;
@@ -173,8 +201,9 @@ pub struct OvalSpec {
 /// 真机实测两条跑道：主用 ~280m（直道 52~71m、半径 24~27m，朝向 ~90°，跑 7 圈），
 /// 偶用 ~400m（直道 ~123m、半径 ~32m，4.5 圈）。这里按 ~85% 概率取小操场、
 /// 15% 取大操场，尺寸/朝向在实测区间内抖动。
+#[must_use]
 pub fn random_oval(distance_m: f64, seed: u64) -> OvalSpec {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let big = rng.random_bool(0.15);
     let (straight, radius) = if big {
@@ -198,13 +227,14 @@ pub fn random_oval(distance_m: f64, seed: u64) -> OvalSpec {
 ///
 /// 和 `stadium_track` 的区别：尺寸可变、起点带一小段"从入口走到跑道"的尾巴、
 /// 每圈叠加相关的 GPS 噪声，所以多圈不会完全重合，而是像真机那样一簇椭圆。
+#[must_use]
 pub fn campus_oval_track(
     center: (f64, f64),
     spec: &OvalSpec,
     sample_step_m: f64,
     seed: u64,
 ) -> Vec<(f64, f64)> {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     let OvalSpec {
         straight,
         radius,
@@ -268,6 +298,7 @@ pub fn campus_oval_track(
 /// 生成绕 `laps` 圈的轨迹（经纬度）。
 ///
 /// `sample_step_m` 是采样间距（米），保证直道和弯道都有足够采样点。
+#[must_use]
 pub fn stadium_track(spec_in: &StadiumSpec, laps: f64, sample_step_m: f64) -> Vec<(f64, f64)> {
     let r = lane_radius(spec_in.lane);
     let per_lap = 2.0 * spec::STRAIGHT + 2.0 * std::f64::consts::PI * r;
@@ -294,6 +325,7 @@ pub fn stadium_track(spec_in: &StadiumSpec, laps: f64, sample_step_m: f64) -> Ve
     clippy::unwrap_used,
     reason = "non-empty is guaranteed by the guard above"
 )]
+#[must_use]
 pub fn looks_like_stadium(points: &[(f64, f64)], tol_m: f64) -> bool {
     if points.len() < 16 {
         return false;
@@ -393,7 +425,9 @@ mod tests {
     #[test]
     fn rejects_non_stadium() {
         // 一条直线不该被认成操场
-        let pts: Vec<(f64, f64)> = (0..100).map(|i| (30.5, 104.0 + i as f64 * 2e-4)).collect();
+        let pts: Vec<(f64, f64)> = (0..100)
+            .map(|i| (30.5, 104.0 + f64::from(i) * 2e-4))
+            .collect();
         assert!(!looks_like_stadium(&pts, 20.0));
     }
 }

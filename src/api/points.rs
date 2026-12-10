@@ -1,3 +1,20 @@
+#![allow(
+    clippy::assert_is_empty,
+    reason = "断言统一写成 assert_eq! 形态，与相邻的长度断言保持一致"
+)]
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::items_after_statements,
+    reason = "局部 use 只服务于紧邻的几行，提到顶部会让可信范围变大"
+)]
+#![allow(
+    clippy::similar_names,
+    reason = "几何公式里 lat/lng/x/y 是通用记号，改名反而看不清式子"
+)]
+
 //! 校园点位：`POST /api/v560/get/1/distance/1`（sportType=4）。
 //!
 //! 这个接口和别的不一样，有两个特殊字段：
@@ -24,6 +41,7 @@ pub const POINTS_PATH: &str = "/api/v560/get/1/distance/1";
 /// 路径末段是**目标距离（米）**，不是固定 `1`。有的学校只在带真实距离时
 /// 才下发点位，写死 `distance/1` 会拿到空集——表现就是「这个学校的打卡点
 /// 拉不起来」，而返回 200 不带错误码，很难往请求上想。
+#[must_use]
 pub fn points_path(distance_m: i64) -> String {
     format!("/api/v560/get/1/distance/{}", distance_m.max(1))
 }
@@ -52,17 +70,19 @@ fn six_digit(v: f64) -> String {
 ///
 /// 注意是把 `https://` 换成 `http://` 再算——早期用 https 算出来全是
 /// `error=10003 签名错误`。
+#[must_use]
 pub fn url_sign(url: &str) -> String {
     let http_url = url.replacen("https://", "http://", 1);
     let mut hasher = md5::Md5::new();
     use md5::Digest;
     hasher.update(format!("{http_url}{SIGN_SALT}").as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::crypto::hex_lower(&hasher.finalize())
 }
 
 /// 构造 `runec` 载荷。
 ///
 /// 明文 = `{uid}{lon:.6}{lat:.6}{整秒ms}`
+#[must_use]
 pub fn runec_plain(uid: &str, lon: f64, lat: f64, start_ms: i64) -> String {
     format!(
         "{uid}{}{}{}",
@@ -73,6 +93,11 @@ pub fn runec_plain(uid: &str, lon: f64, lat: f64, start_ms: i64) -> String {
 }
 
 /// 拉点位（不带缓存）。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn fetch_points(
     client: &Client,
     lat: f64,
@@ -86,6 +111,11 @@ pub fn fetch_points(
 ///
 /// `distance_m` 会进 URL 末段；服务端按这个距离挑点位，所以距离给错
 /// 等于让服务端按另一条路线出点。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn fetch_points_at_distance(
     client: &Client,
     lat: f64,
@@ -135,6 +165,11 @@ pub fn fetch_points_at_distance(
 }
 
 /// 解析点位响应。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn parse_points(v: &Value) -> Result<PointsContext, Error> {
     let payload = v.get("data").unwrap_or(v);
     let points = extract_points(payload)?;
@@ -198,6 +233,7 @@ fn extract_points_depth(payload: &Value, depth: usize) -> Result<Vec<Value>, Err
 }
 
 /// 点位中心（BD-09）。
+#[must_use]
 pub fn center_bd(points: &[(f64, f64)]) -> Option<(f64, f64)> {
     if points.is_empty() {
         return None;
@@ -208,7 +244,8 @@ pub fn center_bd(points: &[(f64, f64)]) -> Option<(f64, f64)> {
     Some((lat, lon))
 }
 
-/// 点位包围盒（BD-09）：(min_lat, min_lon, max_lat, max_lon)。
+/// 点位包围盒（BD-09）：(min_lat, `min_lon`, `max_lat`, `max_lon`)。
+#[must_use]
 pub fn bbox(points: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
     if points.is_empty() {
         return None;
@@ -279,6 +316,11 @@ impl Cache {
 }
 
 /// 带缓存的点位拉取。同一围栏 5 分钟内只打一次接口。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn fetch_points_cached(
     client: &super::client::Client,
     lat: f64,
@@ -293,6 +335,11 @@ pub fn fetch_points_cached(
 /// 先按 `distance/1` 拉；拿到空集且给了 `fallback_distance_m` 时，再按真实
 /// 目标距离拉一次。两次用不同的缓存 key（距离不同 = 不同请求），但仍然
 /// 受 5 分钟 3 次限流约束——所以只在**空集**时才多打一发，正常学校不加请求。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn fetch_points_cached_at(
     client: &super::client::Client,
     lat: f64,
@@ -348,6 +395,7 @@ pub fn clear_cache() {
 }
 
 /// 把点位转成 GCJ-02（OSM 路网对齐用）。
+#[must_use]
 pub fn to_gcj(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
     points
         .iter()
@@ -356,12 +404,14 @@ pub fn to_gcj(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
 }
 
 /// 边长（米），用于判断点位分布范围是否合理。
+#[must_use]
 pub fn span_m(points: &[(f64, f64)]) -> f64 {
     match bbox(points) {
         Some((min_lat, min_lon, max_lat, max_lon)) => {
             const LAT_M: f64 = 111_132.0;
             let dy = (max_lat - min_lat) * LAT_M;
-            let dx = (max_lon - min_lon) * LAT_M * ((min_lat + max_lat) / 2.0).to_radians().cos();
+            let dx =
+                (max_lon - min_lon) * LAT_M * f64::midpoint(min_lat, max_lat).to_radians().cos();
             (dx * dx + dy * dy).sqrt()
         }
         None => 0.0,
@@ -424,7 +474,7 @@ mod tests {
 
     #[test]
     fn runec_plain_format() {
-        let s = runec_plain("12345", 104.0668001, 30.5728002, 1_730_000_123_456);
+        let s = runec_plain("12345", 104.066_800_1, 30.572_800_2, 1_730_000_123_456);
         // uid + lon6 + lat6 + 整秒ms
         assert!(s.starts_with("12345"));
         assert!(s.contains("104.066800"));

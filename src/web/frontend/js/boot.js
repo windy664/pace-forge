@@ -22,7 +22,6 @@ async function boot(candidate) {
   } catch (e) {
     // Only the console password failure is 401 + console_auth; a vendor session
     // expiring is 401 + auth and must show its message instead of the unlock box.
- {
     if (e.status === 401 && e.kind === 'console_auth') {
       showConsoleUnlock(candidate || consoleToken);
       return;

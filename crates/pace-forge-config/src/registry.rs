@@ -95,6 +95,7 @@ pub(crate) const TABLE: &[EntryDef] = &[
         "PACE_IGNORE_CHEAT_FLAG",
         parse_bool
     ),
+    entry!("run.debug_order", "PACE_DEBUG_ORDER", parse_bool),
     entry!("run.dump_policy", "PACE_DUMP_POLICY", parse_str_raw),
 ];
 

@@ -1,3 +1,16 @@
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "浮点取整与窄化发生在坐标、像素和桶下标上，输入已由 1e4 级尺寸与 ±180° 坐标界定"
+)]
+#![allow(
+    clippy::format_collect,
+    reason = "逐段拼接是为了和真机报文对齐，不是通用格式化"
+)]
+#![allow(
+    clippy::similar_names,
+    reason = "几何公式里 lat/lng/x/y 是通用记号，改名反而看不清式子"
+)]
+
 //! 本地 geeToken 生成。
 //!
 //! 极验（GeeTest v4）在真机上会给出一个 `geeToken`，随提交报文一起发给
@@ -47,7 +60,7 @@
 
 use aes::Aes256;
 use base64::Engine;
-use cbc::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+use cbc::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
 use sha2::{Digest, Sha256};
 
 /// AES-256 固定密钥。
@@ -80,9 +93,10 @@ fn make_iv(random4: [u8; 4], plain: &[u8]) -> [u8; 16] {
 ///
 /// `plain` 是设备档案的紧凑 JSON（字段顺序由调用方保证，不要在这里重排）；
 /// `random4` 同一份明文配同一个值得到同一个 token，便于测试。
+#[must_use]
 pub fn encrypt_token(plain: &[u8], random4: [u8; 4]) -> String {
     let iv = make_iv(random4, plain);
-    let cipher = Enc::new(GT_KEY.into(), &iv.into()).encrypt_padded_vec_mut::<Pkcs7>(plain);
+    let cipher = Enc::new(GT_KEY.into(), &iv.into()).encrypt_padded_vec::<Pkcs7>(plain);
 
     let mut out = Vec::with_capacity(25 + cipher.len());
     out.extend_from_slice(MAGIC);
@@ -97,8 +111,9 @@ pub fn encrypt_token(plain: &[u8], random4: [u8; 4]) -> String {
 /// 紧凑 JSON 明文。
 ///
 /// 真机的明文模板有四十来个设备档案字段，这里只放服务端一定会读的三个：
-/// 账号、这次运行的 uuid、场景号。字段顺序固定，不要用 BTreeMap 重排——
+/// 账号、这次运行的 uuid、场景号。字段顺序固定，不要用 `BTreeMap` 重排——
 /// 明文参与摘要，键序变了 iv 就变了，同一个 random4 不再可复现。
+#[must_use]
 pub fn build_plain(uid: &str, uuid: &str, scene: u32) -> String {
     format!(r#"{{"uid":"{uid}","uuid":"{uuid}","scene":{scene}}}"#)
 }
@@ -107,14 +122,16 @@ pub fn build_plain(uid: &str, uuid: &str, scene: u32) -> String {
 pub const SCENE_RUN: u32 = 7;
 
 /// 随机 4 字节。
+#[must_use]
 pub fn random4() -> [u8; 4] {
-    use rand::RngCore;
+    use rand::Rng;
     let mut b = [0u8; 4];
     rand::rng().fill_bytes(&mut b);
     b
 }
 
 /// 一步到位：给 uid/uuid 生成这次提交要用的 token。
+#[must_use]
 pub fn token_for_run(uid: &str, uuid: &str) -> String {
     let plain = build_plain(uid, uuid, SCENE_RUN);
     encrypt_token(plain.as_bytes(), random4())

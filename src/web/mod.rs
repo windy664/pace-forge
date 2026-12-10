@@ -1,3 +1,8 @@
+#![allow(
+    clippy::too_many_lines,
+    reason = "这些是平铺的数据表、注册表或测试夹具，按行数切开反而看不出全貌"
+)]
+
 //! Web 控制台：登录、记录列表、轨迹地图。
 //!
 //! 设计上刻意保持薄：
@@ -30,12 +35,19 @@ use crate::web::http::{
     respond_static,
 };
 use crate::web::state::{AccountSessionAction, Shared, State, lock_state};
-use routes::*;
+use routes::{
+    handle_accounts, handle_add_account, handle_batch, handle_blockers_get, handle_blockers_put,
+    handle_cheat, handle_del_account, handle_device_get, handle_device_put, handle_egress_put,
+    handle_fences, handle_login, handle_login_all, handle_login_one, handle_logout_one,
+    handle_netcheck, handle_obs_fetch, handle_plan, handle_points, handle_raw,
+    handle_record_detail, handle_records, handle_run, handle_semester, handle_starttimes,
+    handle_switch, handle_toggle,
+};
 
 /// 同时在处理的请求上限。
 ///
 /// 控制台是本机工具，几十个并发已经远超正常使用。绑 `0.0.0.0` 暴露到局域网
-/// 后，扫描器或慢速连接会一条条堆线程（tiny_http 没有读超时），线程数无上限
+/// `后，扫描器或慢速连接会一条条堆线程（tiny_http` 没有读超时），线程数无上限
 /// 时内存跟着涨。超限直接回 503，让新连接快速失败，而不是继续排队。
 const MAX_INFLIGHT: usize = 64;
 
@@ -61,6 +73,11 @@ fn try_admit() -> Option<InflightGuard> {
 }
 
 /// 在 `addr` 上启动 Web 控制台并一直服务；只有监听失败才返回。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn serve(addr: &str) -> Result<(), Error> {
     let server =
         Server::http(addr).map_err(|e| ErrorKind::client(format!("监听 {addr} 失败: {e}")))?;
@@ -151,7 +168,9 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
     }
 
     match (method.clone(), path.as_str()) {
-        (Method::Get, "/") => respond_static(request, INDEX_HTML, "text/html; charset=utf-8"),
+        (Method::Get, "/") => {
+            respond_static(request, INDEX_HTML.as_bytes(), "text/html; charset=utf-8")
+        }
         (Method::Post, "/api/login") => {
             // body 坏掉是客户端问题，必须回 400 + 具体原因；早先经 `?` 上抛
             // 到 serve 只写 stderr，tiny_http 兜底回空体 500，调用方无法区分
@@ -304,9 +323,7 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
                 let mut it = rest.splitn(2, '/');
                 let id = it.next().unwrap_or("").to_string();
                 let action = it.next().unwrap_or("");
-                let force = query_param(&query, "force")
-                    .map(|v| v == "1" || v == "true")
-                    .unwrap_or(false);
+                let force = query_param(&query, "force").is_some_and(|v| v == "1" || v == "true");
                 return match (method, action) {
                     (Method::Delete, "") => handle_del_account(request, state, &id, force),
                     (Method::Post, "switch") => handle_switch(request, state, &id),

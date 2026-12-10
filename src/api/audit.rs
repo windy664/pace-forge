@@ -1,3 +1,20 @@
+#![allow(
+    clippy::assert_is_empty,
+    reason = "断言统一写成 assert_eq! 形态，与相邻的长度断言保持一致"
+)]
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::redundant_closure_for_method_calls,
+    reason = "闭包写法与相邻的 map 链一致，换成方法引用会让类型推断更绕"
+)]
+#![allow(
+    clippy::too_many_lines,
+    reason = "这些是平铺的数据表、注册表或测试夹具，按行数切开反而看不出全貌"
+)]
+
 //! 账号体检（关 issue #14）：把跨记录指标算成一份可读报告，再给下一步建议。
 //!
 //! 和 `crosscheck` 的分工：`crosscheck` 只打数，`audit` 在同一批数上加**阈值
@@ -116,6 +133,7 @@ fn is_reversed(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
 }
 
 /// 两两重合：返回 `(i, j, 重合度, 是否反向)`，按重合度降序。
+#[must_use]
 pub fn overlap_pairs(records: &[RunRecord], radius_m: f64) -> Vec<(usize, usize, f64, bool)> {
     let idx: Vec<usize> = (0..records.len())
         .filter(|i| records[*i].track.len() >= 2)
@@ -134,6 +152,7 @@ pub fn overlap_pairs(records: &[RunRecord], radius_m: f64) -> Vec<(usize, usize,
 }
 
 /// 算指标。纯函数，不读环境、不联网。
+#[must_use]
 pub fn metrics(records: &[RunRecord]) -> Metrics {
     let tz = cc::tz_offset_sec();
     let mut m = Metrics {
@@ -182,6 +201,7 @@ pub fn metrics(records: &[RunRecord]) -> Metrics {
 }
 
 /// 阈值判断。命中只出 `Warn`，不拦任何东西。
+#[must_use]
 pub fn findings(m: &Metrics) -> Vec<Finding> {
     let mut out = Vec::new();
     if m.count == 0 {
@@ -295,6 +315,11 @@ pub fn findings(m: &Metrics) -> Vec<Finding> {
 ///
 /// 放在 lib 里而不是 `main.rs`：CI 跑的是 `cargo test --lib`，写在 main 里
 /// 的测试不会被执行。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn parse_tracks_args(args: &[String]) -> Result<(Option<String>, Option<usize>), Error> {
     let mut file: Option<String> = None;
     let mut top: Option<usize> = None;
@@ -330,6 +355,7 @@ pub fn parse_tracks_args(args: &[String]) -> Result<(Option<String>, Option<usiz
 }
 
 /// 把发现翻成动作。每条都指向「下一条记录怎么跑」，不是抽象建议。
+#[must_use]
 pub fn suggestions(m: &Metrics, found: &[Finding]) -> Vec<String> {
     let mut out = Vec::new();
     let has = |code: &str| found.iter().any(|f| f.code == code);

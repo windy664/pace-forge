@@ -1,3 +1,12 @@
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::needless_pass_by_value,
+    reason = "参数按值收是接口约定（axum 提取器 / marker 语义），改引用会引入不必要的生命周期"
+)]
+
 //! `/api/points` `/api/fences` `/api/blockers`：点位、围栏与手绘禁区。
 
 use crate::error::Error;
@@ -75,8 +84,9 @@ pub(crate) fn handle_points(
     };
     let distance_m: i64 = query_param(query, "distance")
         .and_then(|v| v.parse::<f64>().ok())
-        .map(|km| crate::number::round_to_i64(km * 1000.0).unwrap_or(0))
-        .unwrap_or(2000);
+        .map_or(2000, |km| {
+            crate::number::round_to_i64(km * 1000.0).unwrap_or(0)
+        });
 
     match crate::api::points::fetch_points_at_distance(
         &client, anchor.0, anchor.1, None, distance_m,
@@ -101,7 +111,7 @@ pub(crate) fn handle_points(
                             .unwrap_or(""),
                         "isFixed": raw
                             .and_then(|r| r.get("isFixed"))
-                            .and_then(|v| v.as_i64())
+                            .and_then(serde_json::Value::as_i64)
                             .unwrap_or(-1),
                     })
                 })

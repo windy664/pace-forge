@@ -1,3 +1,80 @@
+#![allow(
+    clippy::assert_is_empty,
+    reason = "断言统一写成 assert_eq! 形态，与相邻的长度断言保持一致"
+)]
+#![allow(
+    clippy::bool_to_int_with_if,
+    reason = "这里要的是字节值 0/1，from(bool) 的可读性反而差"
+)]
+#![allow(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "只认小写扩展名是故意的：大写不是本工具导出的格式"
+)]
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "浮点取整与窄化发生在坐标、像素和桶下标上，输入已由 1e4 级尺寸与 ±180° 坐标界定"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "i64/usize 互转只发生在时间戳与下标，值域小于 2^31"
+)]
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "先转无符号的都是长度、计数与时间差，负数在此前已过滤"
+)]
+#![allow(
+    clippy::cloned_instead_of_copied,
+    reason = "元素类型不是 Copy（含 String / Map），copied 编译不过"
+)]
+#![allow(
+    clippy::doc_markdown,
+    reason = "文档里这些是专有名词和路径，加反引号会把正文切碎"
+)]
+#![allow(
+    clippy::implicit_hasher,
+    reason = "签名要对调用方稳定，不引入自定义 hasher 泛型"
+)]
+#![allow(
+    clippy::items_after_statements,
+    reason = "局部 use 只服务于紧邻的几行，提到顶部会让可信范围变大"
+)]
+#![allow(
+    clippy::many_single_char_names,
+    reason = "这里就是数学公式，单字母是行内记号"
+)]
+#![allow(
+    clippy::map_unwrap_or,
+    reason = "unwrap_or 与 map_or 的求值时机在这里有语义差别"
+)]
+#![allow(
+    clippy::match_same_arms,
+    reason = "合并不相关的分支会让「每个变体各自处理」读不出来"
+)]
+#![allow(
+    clippy::missing_errors_doc,
+    reason = "这个入口的错误类别已在返回值与调用方注释里说明"
+)]
+#![allow(
+    clippy::redundant_closure_for_method_calls,
+    reason = "闭包写法与相邻的 map 链一致，换成方法引用会让类型推断更绕"
+)]
+#![allow(
+    clippy::similar_names,
+    reason = "几何公式里 lat/lng/x/y 是通用记号，改名反而看不清式子"
+)]
+#![allow(
+    clippy::too_many_lines,
+    reason = "这些是平铺的数据表、注册表或测试夹具，按行数切开反而看不出全貌"
+)]
+#![allow(
+    clippy::used_underscore_binding,
+    reason = "下划线前缀是这个字段的既有命名（来自真机报文），改名会丢掉原意"
+)]
+
 //! 提交报文构建。
 //!
 //! 两条约束最容易踩：
@@ -132,6 +209,10 @@ pub struct FixedPoint {
     /// 一旦服务端把固定点排在别的位置，我们就标错点，App 详情页会用另一种
     /// 样式（橙色圆点）渲染那个 `isFixed=1` 的点——用户看到的是「五个点位里
     /// 有一个颜色不对，而且位置也不对」。
+    ///
+    /// 证据等级：FridaDump 包内**没找到任何 `setIsFixed` 写入点**，取值确实来自
+    /// 服务端下发；但该类包有 native 抽取盲区，这条不能反过来当成「服务端一定
+    /// 会下发、我们必发 0」的证明——原样透传才是安全的做法。
     pub is_fixed: i64,
 }
 
@@ -164,53 +245,12 @@ pub const FIXED_POINT_HIT_M: f64 = 10.0;
 
 // ── 速度单位 newtype（issue #38）─────────────────────────────────────────
 //
-// FIX-A2 记录的三次口径事故（`speed` 发成 v×3.6、`avgSpeed` 发成累计均值、
-// `bdS == speed/3.6` 把错口径写成定理）病根是同一个：m/s、min/km 在类型上
-// 分不开，只能靠注释声明。下面三个 newtype 让混用在编译期就写不出来：
-// `Pace::from_mps` / `MetersPerSec::pace` 是唯一的换算入口，字段名即口径。
-
-/// 米/秒（`avgSpeed`、`bdS` 的口径）。
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-pub struct MetersPerSec(pub f64);
-
-/// 分/公里（`speed` 的口径，**不是** km/h）。
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-pub struct PaceMinPerKm(pub f64);
-
-impl MetersPerSec {
-    /// 配速 min/km = 1000 / (60·v)。v=0 时真机写 0.0（不是 ∞）。
-    pub fn pace(self) -> PaceMinPerKm {
-        if self.0 > 0.0 {
-            PaceMinPerKm(1_000.0 / (60.0 * self.0))
-        } else {
-            PaceMinPerKm(0.0)
-        }
-    }
-}
-
-impl PaceMinPerKm {
-    /// 反算 m/s；pace=0 返回 0。
-    pub fn to_mps(self) -> MetersPerSec {
-        if self.0 > 0.0 {
-            MetersPerSec(1_000.0 / (60.0 * self.0))
-        } else {
-            MetersPerSec(0.0)
-        }
-    }
-}
-
-/// 一个采样点的三个速度字段（typed），由 [`SpeedFields::from_mps`] 统一派生，
-/// 再序列化成报文；两处发射点（`point_json_full` / `smooth_point_speed`）
-/// 共用它，杜绝一处改了另一处漏。
-#[derive(Debug, Clone, Copy)]
-pub struct SpeedFields {
-    /// 配速 min/km，真机口径 1000/(60·v)，4 位小数。
-    pub speed: PaceMinPerKm,
-    /// 点间速度 m/s（本点到上一点），4 位小数。
-    pub avg_speed: MetersPerSec,
-    /// 低通后的点间速度 m/s（两拍均值，比 avgSpeed 慢一拍），2 位小数。
-    pub bd_s: MetersPerSec,
-}
+// 定义搬进了 `pace_forge_protocol::wire`（#38 第二层）：报文结构要用同一套
+// 类型，放在 crate 外才能让「结构定义 = 报文契约」这一条成立。这里只重导出，
+// 上层仍写 `submit::MetersPerSec`。
+pub use crate::protocol::wire::{
+    MetersPerSec, PaceMinPerKm, PointWire, R2, R4, SpeedFields, SubmitBodyWire,
+};
 
 /// 上报速度的**下限**（m/s）：真机「几乎不动」时最慢能到多少。
 ///
@@ -242,42 +282,12 @@ fn almost_still_speed_mps(idx: usize) -> f64 {
     MIN_REPORTED_SPEED_MPS + (slow - MIN_REPORTED_SPEED_MPS) * u
 }
 
-impl SpeedFields {
-    /// `prev_v` 是上一个采样点的点间速度（起步窗口里为 0）。
-    pub fn from_mps(v: MetersPerSec, prev_v: MetersPerSec) -> Self {
-        let bd_s = if v.0 <= 0.0 {
-            0.0
-        } else if prev_v.0 <= 0.0 {
-            v.0
-        } else {
-            (v.0 + prev_v.0) / 2.0
-        };
-        SpeedFields {
-            speed: v.pace(),
-            avg_speed: v,
-            bd_s: MetersPerSec(bd_s),
-        }
-    }
-
-    /// 报文口径的序列化值：`speed`/`avgSpeed` 4 位小数、`bdS` 2 位。
-    pub fn speed_json(&self) -> f64 {
-        (self.speed.0 * 10_000.0).round() / 10_000.0
-    }
-    /// 报文里的 `avgSpeed`，4 位小数。
-    pub fn avg_speed_json(&self) -> f64 {
-        (self.avg_speed.0 * 10_000.0).round() / 10_000.0
-    }
-    /// 报文里的 `bdS`，2 位小数。
-    pub fn bd_s_json(&self) -> f64 {
-        (self.bd_s.0 * 100.0).round() / 100.0
-    }
-}
-
 /// 每个必到点在轨迹点数组里**首次**被经过的下标（没经过的不出现在结果里）。
 ///
 /// 这是纯内部量：`allLocJson` 的 `type` 字段要在经过打卡点的采样点附近标 2
 /// （服务端 `validPoint` 打分靠点数密度），所以需要知道「落在第几个采样点」。
 /// 它**不是** `fivePointJson` 的 `position`，两者语义不同，不能混用。
+#[must_use]
 pub fn checkpoint_track_indexes(track: &[TrackPoint], coords: &[(f64, f64)]) -> Vec<usize> {
     checkpoint_track_indexes_reserved(track, coords, &std::collections::HashSet::new())
 }
@@ -319,6 +329,7 @@ pub enum MarkMatch {
 
 impl MarkMatch {
     /// 命中的采样点下标；没命中返回 `None`。
+    #[must_use]
     pub fn index(&self) -> Option<usize> {
         match self {
             MarkMatch::Hit { index, .. } | MarkMatch::Relaxed { index, .. } => Some(*index),
@@ -343,6 +354,7 @@ pub enum MissReason {
 /// `strict = true` 时只做第一轮（10 米内、避开保留点），够不着就报
 /// `Missing(StrictRadius)`，不自动放宽距离——给「宁可少标也不偏标」的
 /// 用法留一条明确路径。默认（`PACE_FIXED_STRICT` 未开）保持原兜底行为。
+#[must_use]
 pub fn match_checkpoints(
     track: &[TrackPoint],
     coords: &[(f64, f64)],
@@ -409,6 +421,7 @@ pub fn match_checkpoints(
 ///
 /// 保留这个签名是为了兼容老调用方；新代码请直接用 `match_checkpoints`，
 /// 那样才能知道哪个必到点没标上。
+#[must_use]
 pub fn checkpoint_track_indexes_reserved(
     track: &[TrackPoint],
     coords: &[(f64, f64)],
@@ -416,7 +429,7 @@ pub fn checkpoint_track_indexes_reserved(
 ) -> Vec<usize> {
     match_checkpoints(track, coords, reserved, false)
         .iter()
-        .filter_map(|m| m.index())
+        .filter_map(MarkMatch::index)
         .collect()
 }
 
@@ -453,7 +466,7 @@ fn fixed_strict() -> bool {
 /// 会把这种情况打出来），不再无条件发 true。
 /// `fivePointJson` 里的单个点位（#38 serde 试点）。
 ///
-/// 字段**声明顺序就是报文键序**（serde_json 开了 `preserve_order`）：照 11-11
+/// 字段**声明顺序就是报文键序**（`serde_json` 开了 `preserve_order`）：照 11-11
 /// 那版 `lon` 开头的排法，App 若按位置解析，顺序错一个字段就少画点。原来
 /// 靠手拼 `json!` 时把键序写在注释里让人记，现在由 struct 声明钉死。
 #[derive(Debug, Clone, Serialize)]
@@ -486,6 +499,12 @@ pub struct FixedPointItem<'a> {
 }
 
 /// 把必到点转成 `fivePointJson` 的内层点位数组（JSON 值形式）。
+///
+/// # Panics
+///
+/// 只在内部不变量被破坏时 panic（下标依赖调用方已校验的长度）；
+/// 通过公开入口的正常输入不会走到。
+#[must_use]
 pub fn fixed_point_items(fixed: &[FixedPoint], track: &[TrackPoint], flag_ms: i64) -> Vec<Value> {
     // 每个点的首次经过下标；None = 轨迹没经过它
     let hits: Vec<Option<usize>> = fixed
@@ -552,7 +571,7 @@ pub fn fixed_point_items(fixed: &[FixedPoint], track: &[TrackPoint], flag_ms: i6
                 point_name: &f.point_name,
                 glon,
                 glat,
-                position: hits[i].map(|h| h as i64).unwrap_or(rank as i64),
+                position: hits[i].map_or(rank as i64, |h| h as i64),
                 flag: flag_ms,
                 id: FIXED_POINT_ID_BASE + rank as i64,
                 is_pass: true,
@@ -586,6 +605,7 @@ pub enum FixedPointMode {
 
 /// 固定点口径：配置 `run.fixed_point`（env `PACE_FIXED_POINT=auto|all0|server`；
 /// 旧变量 `PACE_FORCE_NORMAL_POINT` 0→server / 1→all0 的兼容在配置层完成）。
+#[must_use]
 pub fn fixed_point_mode() -> FixedPointMode {
     match crate::config::global().run.fixed_point {
         crate::config::FixedPoint::AllNormal => FixedPointMode::AllNormal,
@@ -595,11 +615,13 @@ pub fn fixed_point_mode() -> FixedPointMode {
 }
 
 /// 兼容旧调用：仅 `AllNormal` 时为 true（flow 的点位顺序日志用它判断服务端是否判顺序）。
+#[must_use]
 pub fn force_normal_point() -> bool {
     fixed_point_mode() == FixedPointMode::AllNormal
 }
 
 /// 按模式把服务端 `is_fixed` 映射成下发的 `isFixed` 列表（与输入同序）。
+#[must_use]
 pub fn fixed_marks(server: &[i64]) -> Vec<i64> {
     match fixed_point_mode() {
         FixedPointMode::AllNormal => vec![0; server.len()],
@@ -647,6 +669,7 @@ fn auto_fixed_marks(server: &[i64]) -> Vec<i64> {
 ///   真实提交去赌。要改得等抓到真机 `save/record` 的 body。
 ///
 /// 要退回旧行为（发 -1）做对照实验时设 `PACE_RUN_AREA_ID=-1`。
+#[must_use]
 pub fn payload_run_area_id(real: i64) -> i64 {
     // 默认发**真实围栏 id**（1668），不是 -1。
     //
@@ -796,13 +819,14 @@ pub struct PointCursor {
     /// 累计 `(位移 m, 时长 s, 步数)`。
     pub cum: (f64, i64, i64),
     /// 上一个采样点的时间戳（毫秒）。
-    pub prev_time: i64,
+    pub last_time: i64,
     /// 到上一点的速度（m/s）。
     pub prev_v: f64,
 }
 
 impl PointCursor {
     /// 以首点初始化游标（首点没有「前一点」，累计从 0 起）。
+    #[must_use]
     pub fn new(first: &TrackPoint) -> Self {
         PointCursor {
             prev: (first.lat, first.lon),
@@ -832,15 +856,15 @@ pub fn point_json_full(
     let PointCursor {
         prev,
         cum,
-        prev_time,
+        last_time,
         prev_v,
     } = cur;
-    let (prev, cum, prev_time, prev_v): (
+    let (prev, cum, last_time, prev_v): (
         &mut (f64, f64),
         &mut (f64, i64, i64),
         &mut i64,
         &mut f64,
-    ) = (prev, cum, prev_time, prev_v);
+    ) = (prev, cum, last_time, prev_v);
     // BD-09 → GCJ-02（原点是 BD-09，服务端要 gcj02）
     let (glat, glng) = crate::api::coord::bd09_to_gcj02(p.lat, p.lon);
 
@@ -859,9 +883,9 @@ pub fn point_json_full(
     let gap_sec = if idx == 0 {
         0.0
     } else {
-        ((p.time_ms - *prev_time) as f64 / 1000.0).max(0.1)
+        ((p.time_ms - *last_time) as f64 / 1000.0).max(0.1)
     };
-    *prev_time = p.time_ms;
+    *last_time = p.time_ms;
 
     // 起步窗口（GPS 刚锁定、位移被过滤的那 15%）。
     //
@@ -986,14 +1010,15 @@ pub fn point_json_full(
     //
     // 哈希里必须带 idx：只用 lon 的话，一条南北向轨迹全程经度不变，
     // radius 就成了常量（实测整条 2.3 一个值），反而更好认。
-    let h2 = ((p.lon.to_bits() ^ seed).wrapping_add((idx as u64).wrapping_mul(0x9E3779B97F4A7C15)))
-        .wrapping_mul(6364136223846793005);
+    let h2 = ((p.lon.to_bits() ^ seed)
+        .wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+    .wrapping_mul(6_364_136_223_846_793_005);
     let radius = ((1.4 + ((h2 >> 40) % 10) as f64 * 0.1) * 100.0).round() / 100.0;
 
     // 卫星数：真机 40~53（众数 46~49）。早先 10~34 整体偏小，等于「只锁定
     // 十几颗星」，而这条真机记录在开阔校园里一直在 46 颗上下。
     // 逐点按序号伪随机，同 seed 可复现。
-    let h3 = (idx as u64).wrapping_mul(0x2545F4914F6CDD1D) ^ seed;
+    let h3 = (idx as u64).wrapping_mul(0x2545_F491_4F6C_DD1D) ^ seed;
     let count = 40 + ((h3 >> 32) % 13) as i64;
 
     // 航向角：首点没有上一点，记 0；其余按大圆方位角算真实朝向。
@@ -1028,7 +1053,7 @@ pub fn point_json_full(
     // ≈1.2m、最大 ≈2.5m，累计爬升 ≈38m/km，与真机同量级。
     // 相位由 seed 定，同 seed 可复现。
     let ph = |k: u64| {
-        ((seed ^ k).wrapping_mul(0x9E3779B97F4A7C15) >> 40) as f64 / 16_777_216.0
+        ((seed ^ k).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f64 / 16_777_216.0
             * std::f64::consts::TAU
     };
     let fi = idx as f64;
@@ -1036,7 +1061,7 @@ pub fn point_json_full(
     // 三项加起来正好等于半宽，理论极值就是区间边界，所以 clamp 几乎不触发
     // ——clamp 一旦触发会在边界压出一排平点，那才是明显的假。
     let (base, half, lo, hi) = match alt_range {
-        Some((lo, hi)) if hi > lo + 1.0 => ((lo + hi) / 2.0, (hi - lo) / 2.0, lo, hi),
+        Some((lo, hi)) if hi > lo + 1.0 => (f64::midpoint(lo, hi), (hi - lo) / 2.0, lo, hi),
         // 默认：真机 `bdA` 实测 142.4~158.5，取 150 ± 8
         _ => (150.0, 8.0, 142.0, 158.0),
     };
@@ -1081,77 +1106,64 @@ pub fn point_json_full(
     // 自动暂停点：真机是收尾转折点前连着的几个点（第 75~78、82 个点）
     let paused = n >= 20 && idx + 4 >= tail && idx < tail;
 
-    json!({
+    PointWire {
         // 点间速度（m/s）：本点到上一点的位移 / 采样间隔。真机就是这么算的
         // （触类：idx42 真机 0.38 = 1.884m/5s），不是累计均值。
-        "avgSpeed": sp.avg_speed_json(),
+        avg_speed: R4::from(sp.avg_speed),
         // 海拔三兄弟不能是 0：服务端按它们算累计爬升，全 0 等于「在海底跑」
-        "bdA": (altitude * 10.0).round() / 10.0,
-        "bdD": (bearing * 10.0).round() / 10.0,
-        "bdG": 1,
+        bd_a: (altitude * 10.0).round() / 10.0,
+        bd_d: (bearing * 10.0).round() / 10.0,
+        bd_g: 1,
         // 低通后的点间速度（m/s），两拍均值。真机 2 位小数，且**恒不等于**
         // `speed/3.6`（那是把配速当 km/h 的错口径）。
-        "bdS": sp.bd_s_json(),
-        "coorType": "gcj02",
-        "count": count,
-        "dtr": 0.0,
-        // flag 是**整场跑步的起始毫秒戳**，不是每个采样点各自的定位时刻。
-        //
-        // 真机 114 个点的 flag 全部相等（1790913882164，跨度 0），
-        // segment_json / speed_json / step_freq_json / laps_json /
-        // fixed_point_json 里也是同一个值。时间进度另外由 totalTime
-        // （累计秒）、gainTime（"YYYY-MM-DD HH:MM:SS"）、beginTime/endTime
-        // （毫秒）表达，不需要 flag 再承担一份。
-        //
-        // 早先这里发 p.time_ms、逐点递增，和真机正好相反：真机是整场一个
-        // 常量，递增反而成了指纹。
-        "flag": start_ms,
-        "gLat": (glat * 1e7).round() / 1e7,
-        "gLng": (glng * 1e7).round() / 1e7,
-        "gainTime": gain_time,
+        bd_s: R2::from(sp.bd_s),
+        coor_type: "gcj02",
+        count,
+        dtr: 0.0,
+        // flag 是**整场跑步的起始毫秒戳**，不是每个采样点各自的定位时刻；
+        // 时间进度另外由 totalTime / gainTime / beginTime/endTime 表达。
+        // 逐点递增反而是指纹，真机 114 个点全部相等。
+        flag: start_ms,
+        g_lat: (glat * 1e7).round() / 1e7,
+        g_lng: (glng * 1e7).round() / 1e7,
+        gain_time,
         // 服务端自增 id 的量级：真机这条记录的点是 3516~3629，连续递增。
-        "id": id_base(seed, 1200) + 3000 + idx as i64,
+        id: id_base(seed, 1200) + 3000 + idx as i64,
         // lat/lng 是**占位 -1.0**，真实坐标只走 gLat/gLng（GCJ-02）。
-        //
-        // 真机 114 个点无一例外都是 -1.0 / -1.0。这一条曾经被反着改过一次
-        // （当时的理由是「服务端按 lat/lng 判点位」），但真机对象就是 -1，
-        // 想和真机逐字段对齐只能填 -1；判点位的坐标取 gLat/gLng。
-        "lat": -1.0,
-        "lng": -1.0,
-        "locType": 1,
-        "locationId": "",
-        // 排队序号：真机 0..24，起步段（前 `startup` 个点）全 0，之后
-        // **每 4 个点 +1** 的等宽台阶到 24（`19→1、23→2、…、103→22`）。
-        // 不是按位置比例插值：那样是 4.09 个点一档，会一路累积漂移，
-        // 审计点名 14/114 个下标恒为真机 +1（docs/audit/AUDIT-round.md A5）。
-        "queueNum": crate::track::queue_num(idx, n, startup),
-        "radius": (radius * 100.0).round() / 100.0,
+        // 真机 114 个点无一例外都是 -1.0 / -1.0；判点位的坐标取 gLat/gLng。
+        lat: -1.0,
+        lng: -1.0,
+        loc_type: 1,
+        location_id: "",
+        // 排队序号：起步段全 0，之后**每 4 个点 +1** 的等宽台阶到 24
+        // （`19→1、23→2、…、103→22`），不是按位置比例插值。
+        queue_num: crate::track::queue_num(idx, n, startup),
+        radius: (radius * 100.0).round() / 100.0,
         // **配速 min/km**，不是 km/h。真机 114/114 点满足
-        // `speed × avgSpeed = 1000/60 = 16.6667`（idx60: 5.08 × 3.28），
-        // 这是判「单位有没有认反」唯一可靠的等式。
-        "speed": sp.speed_json(),
-        // state 是「运动 / 暂停 / 收尾」三态：1 运动中、2 自动暂停、3 收尾。
-        //
-        // 真机实测 {1: 78, 2: 5, 3: 31}：31 个 3 从第 83 个点一直覆盖到最后
-        // （收尾阶段），5 个 2 紧挨在这个转折点之前（自动暂停）。
-        // 早先把它当「速度合规三态」用（0 合规 / 1 慢于下限 / 2 快于上限），
-        // 和真机语义完全不同——真机 114 个点里 state=0 出现 0 次。
-        "state": if idx >= tail { 3 } else if paused { 2 } else { 1 },
-        // 局部步幅 = 本段位移 / 本段步数。
-        //
-        // 原来是 ((cum.0 / cum.0.max(1.0)) * (cum.0 / total_steps) ...)——
-        // 进这分支的前提就是 cum.0 > 1.0，所以第一个因子恒等于 1.0，
-        // 整个表达式化简成「累计里程 / 全程步数」，是个随点序单调增长的
-        // 累积平均值，不是采样点的即时步幅。真实 App 这里是局部量。
-        "stepDistance": step_distance,
-        "totalDis": (cum.0 * 10000.0).round() / 10000.0,
-        "totalTime": cum.1,
-        "type": ptype,
-        "validDis": (cum.0 * 10000.0).round() / 10000.0,
-        "validTime": cum.1,
-        // 真机点里**没有** steps 字段（步数只出现在 segment_json 的
-        // avgStep / laps_json 的 step 里），这里不再多发一个。
-    })
+        // `speed × avgSpeed = 1000/60 = 16.6667`，这是判「单位有没有认反」
+        // 唯一可靠的等式。
+        speed: R4::from(sp.speed),
+        // 三态：1 运动中、2 自动暂停、3 收尾。真机实测 {1: 78, 2: 5, 3: 31}，
+        // 31 个 3 从第 83 个点覆盖到最后，5 个 2 紧挨在转折点之前。
+        state: if idx >= tail {
+            3
+        } else if paused {
+            2
+        } else {
+            1
+        },
+        // 局部步幅 = 本段位移 / 本段步数，不是「累计里程 / 全程步数」那种
+        // 单调增长的累积平均值。
+        step_distance,
+        total_dis: (cum.0 * 10000.0).round() / 10000.0,
+        total_time: cum.1,
+        point_type: ptype,
+        valid_dis: (cum.0 * 10000.0).round() / 10000.0,
+        valid_time: cum.1,
+    }
+    // 真机点里**没有** steps 字段（步数只出现在 segment_json 的 avgStep /
+    // laps_json 的 step 里），结构定义里也不再留位。
+    .to_value()
 }
 
 /// 服务端自增 id 的起点。
@@ -1169,7 +1181,7 @@ fn id_base(seed: u64, span: i64) -> i64 {
 ///
 /// 这是「自检守 A、提交发 B」的根治手段：不再让 preflight 吃内存里的
 /// `sim`，而是先把报文 JSON 造出来、再反解回来校验。检查对象和发送对象
-/// 从此物理上是同一份数据——不管以后谁在 build() 里塞新东西，只要它进了
+/// 从此物理上是同一份数据——不管以后谁在 `build()` 里塞新东西，只要它进了
 /// 报文就会被检查到，进不了报文的东西也不会被误认为已检查。
 #[derive(Debug, Clone)]
 pub struct VerifyView {
@@ -1196,10 +1208,11 @@ pub struct VerifyView {
 }
 
 impl VerifyView {
-    /// 包成 preflight 要的 SimResult 形状。
+    /// 包成 preflight 要的 `SimResult` 形状。
     ///
     /// 只填能从报文读到的东西；读不到的（瞬时速度、步幅）留空，
     /// 让相关检查自己跳过，而不是拿内存里的值冒充。
+    #[must_use]
     pub fn as_sim(&self) -> crate::track::SimResult {
         crate::track::SimResult {
             speeds: Vec::new(),
@@ -1207,7 +1220,7 @@ impl VerifyView {
             strides: Vec::new(),
             total_steps: self.total_steps,
             avg_cadence: if self.total_time_sec > 0 {
-                self.total_steps as f64 / (self.total_time_sec as f64 / 60.0)
+                f64::from(self.total_steps) / (self.total_time_sec as f64 / 60.0)
             } else {
                 0.0
             },
@@ -1219,18 +1232,26 @@ impl VerifyView {
 }
 
 /// 从提交报文反解出校验视图。字段名和 `point_json_full` / `build` 一一对应。
+///
+/// # Panics
+///
+/// 只在内部不变量被破坏时 panic（下标依赖调用方已校验的长度）；
+/// 通过公开入口的正常输入不会走到。
 pub fn verify_view(body: &Value, pts: &[Value]) -> Result<VerifyView, Error> {
     // 报文里的 allLocJson 现在是空串（轨迹只走 OBS），点位由调用方传进来
     let start_ms = body
         .get("startTime")
-        .and_then(|v| v.as_i64())
+        .and_then(serde_json::Value::as_i64)
         .or_else(|| {
             pts.first()
                 .and_then(|p| p.get("flag"))
-                .and_then(|f| f.as_i64())
+                .and_then(serde_json::Value::as_i64)
         })
         .ok_or_else(|| ErrorKind::client("报文缺 startTime".into()))?;
-    let stop_ms = body.get("stopTime").and_then(|v| v.as_i64()).unwrap_or(0);
+    let stop_ms = body
+        .get("stopTime")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
 
     let arr: Vec<Value> = pts.to_vec();
     if arr.is_empty() {
@@ -1240,13 +1261,22 @@ pub fn verify_view(body: &Value, pts: &[Value]) -> Result<VerifyView, Error> {
     let mut points: Vec<TrackPoint> = Vec::with_capacity(arr.len());
     for (i, q) in arr.iter().enumerate() {
         // 真实坐标在 gLat/gLng（GCJ-02）；lat/lng 是 -1 占位
-        let glat = q.get("gLat").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let glng = q.get("gLng").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let glat = q
+            .get("gLat")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let glng = q
+            .get("gLng")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
         if glat == 0.0 || glng == 0.0 {
             return Err(ErrorKind::client(format!("第 {i} 个点缺 gLat/gLng")));
         }
         let (lat, lon) = crate::api::coord::gcj02_to_bd09(glat, glng);
-        let total_time = q.get("totalTime").and_then(|v| v.as_i64()).unwrap_or(0);
+        let total_time = q
+            .get("totalTime")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
         points.push(TrackPoint {
             lat,
             lon,
@@ -1261,18 +1291,18 @@ pub fn verify_view(body: &Value, pts: &[Value]) -> Result<VerifyView, Error> {
     let last = arr.last().unwrap();
     let total_distance_m = last
         .get("totalDis")
-        .and_then(|v| v.as_f64())
+        .and_then(serde_json::Value::as_f64)
         .ok_or_else(|| ErrorKind::client("末点缺 totalDis".into()))?;
     let total_time_sec = last
         .get("totalTime")
-        .and_then(|v| v.as_i64())
+        .and_then(serde_json::Value::as_i64)
         .ok_or_else(|| ErrorKind::client("末点缺 totalTime".into()))?;
     // 真机点位里没有 steps 字段（步数只在 segment_json / laps_json 里），
     // 所以总步数优先从报文顶层的 totalSteps 取，占位点位上带的 steps 只作兜底。
     let total_steps = last
         .get("steps")
-        .and_then(|v| v.as_i64())
-        .or_else(|| body.get("totalSteps").and_then(|v| v.as_i64()))
+        .and_then(serde_json::Value::as_i64)
+        .or_else(|| body.get("totalSteps").and_then(serde_json::Value::as_i64))
         .ok_or_else(|| ErrorKind::client("报文缺 totalSteps，点位也没有 steps".into()))?
         as i32;
 
@@ -1307,11 +1337,15 @@ pub fn verify_view(body: &Value, pts: &[Value]) -> Result<VerifyView, Error> {
         },
         step_buckets,
         speed_buckets,
-        speed_field: body.get("speed").and_then(|v| v.as_i64()).unwrap_or(0),
+        speed_field: body
+            .get("speed")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0),
     })
 }
 
 /// 计算 `speed` 字段：配速（分/公里）× 1000。
+#[must_use]
 pub fn speed_field(distance_m: f64, time_sec: i64) -> i64 {
     if distance_m <= 0.0 || time_sec <= 0 {
         return 0;
@@ -1329,6 +1363,7 @@ pub fn speed_field(distance_m: f64, time_sec: i64) -> i64 {
 /// | p < 10（快于 6:00/km） | 33/p + 4.1 |
 /// | 10 ≤ p < 12 | 102/p − 3.7 |
 /// | p ≥ 12（慢于 5:00/km） | 33.6/p + 1 |
+#[must_use]
 pub fn met_for_pace(pace_min_per_km: f64) -> f64 {
     if !(pace_min_per_km.is_finite()) || pace_min_per_km <= 0.0 {
         return 0.0;
@@ -1343,6 +1378,7 @@ pub fn met_for_pace(pace_min_per_km: f64) -> f64 {
 }
 
 /// 卡路里（千卡）= 体重 × MET × 小时数。
+#[must_use]
 pub fn calorie_for(distance_m: f64, time_sec: i64, weight_kg: f64) -> i64 {
     if distance_m <= 0.0 || time_sec <= 0 || weight_kg <= 0.0 {
         return 0;
@@ -1357,6 +1393,7 @@ pub fn calorie_for(distance_m: f64, time_sec: i64, weight_kg: f64) -> i64 {
 ///
 /// 真机有这个字段且非零；发 `0` 等于自称「全程不做功」，与 pace、步频、
 /// 卡路里三项都对不上。乘 1.1 是官方的体重→功率经验系数。
+#[must_use]
 pub fn avg_power_for(distance_m: f64, time_sec: i64, weight_kg: f64) -> i64 {
     if distance_m <= 0.0 || time_sec <= 0 || weight_kg <= 0.0 {
         return 0;
@@ -1374,12 +1411,16 @@ pub fn avg_power_for(distance_m: f64, time_sec: i64, weight_kg: f64) -> i64 {
 /// 必须用报文里的 `bdA` 序列而不是另算一套海拔：服务端按相邻采样点的
 /// 海拔差累计爬升，若上报值与点位序列不一致，`totalAscent` 与轨迹直接
 /// 互相矛盾——而 pace 原来恒定发 0，等于「一条有起伏的轨迹零爬升」。
+#[must_use]
 pub fn total_ascent_from_points(pts: &[Value]) -> i32 {
     let ser: Vec<(f64, f64)> = pts
         .iter()
         .filter_map(|p| {
-            let a = p.get("bdA").and_then(|v| v.as_f64())?;
-            let d = p.get("totalDis").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let a = p.get("bdA").and_then(serde_json::Value::as_f64)?;
+            let d = p
+                .get("totalDis")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0);
             Some((d, a))
         })
         .collect();
@@ -1486,41 +1527,51 @@ pub fn smooth_point_speed(items: &mut [Value]) {
 /// 从已组装好的点位数组切圈（每 1000m 一圈，末圈 `isFullLap=false`）。
 ///
 /// 结构对齐真机 OBS `laps_json`（14 个字段）：
-/// `avgPace` 用十进制分钟/公里、`avgStride` 用厘米、`elevationGain` 按圈内
+/// `avgPace` 用**秒/公里**、`avgStride` 用厘米、`elevationGain` 按圈内
 /// 正增量累计、`endAltRel` 相对首点海拔。
+///
+/// `avgPace` 的单位曾是十进制分钟/公里（如 7.16 表示 7'10"），这是从参考实现
+/// 里读岔了——上游 `wire.rs` 写的是「按秒/公里写入，供客户端格式化为分:秒」。
+/// 实测证据（#76）：2km/14min 的记录提交成功后，App「每公里数据」的配速列
+/// 显示 `0'07"`、`0'06"`，正好是把 7.16 / 6.44 当秒渲染的结果；真实应显示
+/// 7'16" / 6'44"。所以这里按秒发，App 才会把 436 渲染成 7'16"。
 ///
 /// pace 原来发空数组。真机跑 2 公里必有 2 圈，空数组等于「这条轨迹没有
 /// 分段信息」，而服务端的分段审核、圈配速展示都读这一列。
 ///
 /// `total_steps` 是全程步数：真机点位里**没有** `steps` 字段，所以圈步数
 /// 不能再从点位反解，改成按「圈内里程 / 全程里程 × 全程步数」分配，
-/// 这样各圈 `step` 之和仍然精确等于 `totalSteps`（audit_derived 会核对）。
+/// 这样各圈 `step` 之和仍然精确等于 `totalSteps`（`audit_derived` 会核对）。
+#[must_use]
 pub fn build_laps_from_points(pts: &[Value], start_ms: i64, total_steps: i64) -> Vec<Value> {
     let mut laps: Vec<Value> = Vec::new();
     let Some(last) = pts.last() else { return laps };
-    let last_dis = last.get("totalDis").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let last_dis = last
+        .get("totalDis")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0);
     let alt0 = pts
         .first()
         .and_then(|p| p.get("bdA"))
-        .and_then(|v| v.as_f64())
+        .and_then(serde_json::Value::as_f64)
         .unwrap_or(0.0);
     if pts.len() < 2 || last_dis <= 0.0 {
         return laps;
     }
 
-    let num = |q: &Value, k: &str| q.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let num = |q: &Value, k: &str| q.get(k).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
     let r2 = |x: f64| (x * 100.0).round() / 100.0;
     let r4 = |x: f64| (x * 10000.0).round() / 10000.0;
     // 截至里程 d 的累计步数（按里程比例分配，全程末值正好等于 total_steps）
     let steps_at =
         |d: f64| -> i64 { ((total_steps as f64) * (d / last_dis).clamp(0.0, 1.0)).round() as i64 };
 
-    let (mut prev_d, mut prev_t, mut prev_steps, mut prev_gain) = (0.0f64, 0i64, 0i64, 0.0f64);
+    let (mut last_d, mut last_t, mut last_steps, mut last_gain) = (0.0f64, 0i64, 0i64, 0.0f64);
     // 上限防止异常数据把循环卡死（每圈至少 1m 才继续）
     let mut guard = 0usize;
-    while prev_d < last_dis && guard < 10_000 {
+    while last_d < last_dis && guard < 10_000 {
         guard += 1;
-        let d_now = (prev_d + 1000.0).min(last_dis);
+        let d_now = (last_d + 1000.0).min(last_dis);
         let (mut t_now, mut altitude) = (num(last, "totalTime") as i64, num(last, "bdA"));
         let mut gain = 0.0f64;
         for pair in pts.windows(2) {
@@ -1538,18 +1589,18 @@ pub fn build_laps_from_points(pts: &[Value], start_ms: i64, total_steps: i64) ->
             gain += climb;
         }
         let steps = steps_at(d_now);
-        let lap_d = d_now - prev_d;
-        let lap_t = t_now - prev_t;
-        let lap_steps = steps - prev_steps;
+        let lap_d = d_now - last_d;
+        let lap_t = t_now - last_t;
+        let lap_steps = steps - last_steps;
         let idx = laps.len() as i64 + 1;
         laps.push(json!({
             "avgCadence": if lap_t > 0 { json!(r2(lap_steps as f64 / (lap_t as f64 / 60.0))) } else { Value::Null },
-            "avgPace": if lap_t > 0 && lap_d > 0.0 { json!(r4(lap_t as f64 / 60.0 / (lap_d / 1000.0))) } else { Value::Null },
+            "avgPace": if lap_t > 0 && lap_d > 0.0 { json!(r2(lap_t as f64 / (lap_d / 1000.0))) } else { Value::Null },
             "avgStride": if lap_steps > 0 { json!(r2(lap_d / lap_steps as f64 * 100.0)) } else { Value::Null },
             "cumulativeDuration": t_now,
             "distance": r4(lap_d),
             "duration": lap_t,
-            "elevationGain": r2(gain - prev_gain),
+            "elevationGain": r2(gain - last_gain),
             "endAltAbs": r2(altitude),
             "endAltRel": r2(altitude - alt0),
             "flag": start_ms,
@@ -1558,10 +1609,10 @@ pub fn build_laps_from_points(pts: &[Value], start_ms: i64, total_steps: i64) ->
             "lapIndex": idx,
             "step": lap_steps,
         }));
-        prev_d = d_now;
-        prev_t = t_now;
-        prev_steps = steps;
-        prev_gain = gain;
+        last_d = d_now;
+        last_t = t_now;
+        last_steps = steps;
+        last_gain = gain;
         // 末圈已到终点，避免 last_dis 恰好是整数倍时再切一个 0 长度圈
         if d_now >= last_dis {
             break;
@@ -1598,11 +1649,18 @@ pub fn build_laps_from_points(pts: &[Value], start_ms: i64, total_steps: i64) ->
 ///    不会让段里程和少于 `totalDis`。
 ///
 /// `total_steps` 按里程比例分摊到各段，段 `avgStep` 之和 ≈ `totalSteps`。
+#[must_use]
 pub fn build_segments_from_points(pts: &[Value], start_ms: i64, total_steps: i64) -> Vec<Value> {
     let mut segs: Vec<Value> = Vec::new();
     let Some(last) = pts.last() else { return segs };
-    let total_sec = last.get("totalTime").and_then(|v| v.as_i64()).unwrap_or(0);
-    let total_dis = last.get("totalDis").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let total_sec = last
+        .get("totalTime")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let total_dis = last
+        .get("totalDis")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0);
     if pts.len() < 2 || total_sec <= 0 || total_dis <= 0.0 {
         return segs;
     }
@@ -1669,7 +1727,7 @@ pub fn build_segments_from_points(pts: &[Value], start_ms: i64, total_steps: i64
     // 累计步数：按「到这一秒为止的累计里程占末点累计里程的比例」分配。
     // 分母取段表最后一个窗口的右端（而不是末点 totalDis），这样
     // `steps_at(末段右端) == total_steps` 恒成立，Σ段步数 == 报文总步数。
-    let steps_end = windows.last().map(|w| w.1).unwrap_or(total_sec);
+    let steps_end = windows.last().map_or(total_sec, |w| w.1);
     let steps_denom = (dis_at(steps_end)).max(1e-6);
     let steps_at = |sec: i64| -> i64 {
         (((total_steps as f64) * dis_at(sec) / steps_denom).round() as i64).clamp(0, total_steps)
@@ -1714,7 +1772,7 @@ pub fn build_segments_from_points(pts: &[Value], start_ms: i64, total_steps: i64
 
 /// 累计里程在 `sec`（相对起跑，秒）处的值：点位按 totalTime 升序，线性插值。
 fn cumulative_dis_at(pts: &[Value], sec: i64) -> f64 {
-    let num = |q: &Value, k: &str| q.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let num = |q: &Value, k: &str| q.get(k).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
     if pts.is_empty() {
         return 0.0;
     }
@@ -1724,7 +1782,9 @@ fn cumulative_dis_at(pts: &[Value], sec: i64) -> f64 {
     }
     for q in &pts[1..] {
         let cur = (
-            q.get("totalTime").and_then(|v| v.as_i64()).unwrap_or(0),
+            q.get("totalTime")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0),
             num(q, "totalDis"),
         );
         if cur.0 >= sec {
@@ -1748,20 +1808,27 @@ fn cumulative_dis_at(pts: &[Value], sec: i64) -> f64 {
 /// 反算一遍，跟声明值比——检查对象与发送对象是同一份。
 ///
 /// 返回空 vec 表示自洽；非空表示必须拦下（不是提示）。
+#[must_use]
 pub fn audit_derived(body: &Value, pts: &[Value]) -> Vec<String> {
     let mut probs: Vec<String> = Vec::new();
     if pts.is_empty() {
         return vec!["点位列是空的，派生字段无从校验".into()];
     }
     let pts: Vec<Value> = pts.to_vec();
-    let dis = body.get("totalDis").and_then(|v| v.as_i64()).unwrap_or(0);
-    let time_sec = body.get("totalTime").and_then(|v| v.as_i64()).unwrap_or(0);
+    let dis = body
+        .get("totalDis")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let time_sec = body
+        .get("totalTime")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
 
     // 1) 累计爬升 = 点位 bdA 正增量之和
-    let expect_ascent = total_ascent_from_points(&pts) as i64;
+    let expect_ascent = i64::from(total_ascent_from_points(&pts));
     let declared_ascent = body
         .get("totalAscent")
-        .and_then(|v| v.as_i64())
+        .and_then(serde_json::Value::as_i64)
         .unwrap_or(i64::MIN);
     if (declared_ascent - expect_ascent).abs() > 1 {
         probs.push(format!(
@@ -1773,7 +1840,7 @@ pub fn audit_derived(body: &Value, pts: &[Value]) -> Vec<String> {
     let expect_cal = calorie_for(dis as f64, time_sec, DEFAULT_WEIGHT_KG);
     let declared_cal = body
         .get("calorie")
-        .and_then(|v| v.as_i64())
+        .and_then(serde_json::Value::as_i64)
         .unwrap_or(i64::MIN);
     if (declared_cal - expect_cal).abs() > 2 {
         probs.push(format!(
@@ -1785,7 +1852,7 @@ pub fn audit_derived(body: &Value, pts: &[Value]) -> Vec<String> {
     let expect_pow = avg_power_for(dis as f64, time_sec, DEFAULT_WEIGHT_KG);
     let declared_pow = body
         .get("avgPower")
-        .and_then(|v| v.as_i64())
+        .and_then(serde_json::Value::as_i64)
         .unwrap_or(i64::MIN);
     if declared_pow != expect_pow {
         probs.push(format!(
@@ -1797,7 +1864,7 @@ pub fn audit_derived(body: &Value, pts: &[Value]) -> Vec<String> {
     let expect_speed = speed_field(dis as f64, time_sec);
     let declared_speed = body
         .get("speed")
-        .and_then(|v| v.as_i64())
+        .and_then(serde_json::Value::as_i64)
         .unwrap_or(i64::MIN);
     if declared_speed != expect_speed {
         probs.push(format!(
@@ -1808,8 +1875,12 @@ pub fn audit_derived(body: &Value, pts: &[Value]) -> Vec<String> {
     // 5) 圈数据存在时，圈里程和 / 圈时长和必须与总量一致
     let laps = build_laps_from_points(
         &pts,
-        body.get("startTime").and_then(|v| v.as_i64()).unwrap_or(0),
-        body.get("totalSteps").and_then(|v| v.as_i64()).unwrap_or(0),
+        body.get("startTime")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0),
+        body.get("totalSteps")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0),
     );
     if !laps.is_empty() {
         let sum_d: f64 = laps.iter().filter_map(|l| l["distance"].as_f64()).sum();
@@ -1831,6 +1902,11 @@ pub fn audit_derived(body: &Value, pts: &[Value]) -> Vec<String> {
     probs
 }
 /// 构建完整提交报文。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn build(
     params: &SubmitParams,
     points: &[TrackPoint],
@@ -1864,6 +1940,11 @@ pub fn build(
 /// - `start_ms`：seed（`id`/`count`/`radius`/`type`/`bdA` 的相位）、`flag`、
 ///   `stepDistance`、起步窗口；
 /// - `alt_range`：`bdA` 区间。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn build_points(
     track: &[TrackPoint],
     fixed: &[FixedPoint],
@@ -1874,13 +1955,13 @@ pub fn build_points(
         return Err(ErrorKind::client("轨迹为空，无法组装点位".into()));
     }
     // 逐点生成，累计量必须顺序推进。游标状态收成一个 `PointCursor`（#38）：
-    // 首点坐标进 prev，prev_time 取首点时间戳，bdS 的上一拍速度从 0 起。
+    // 首点坐标进 prev，last_time 取首点时间戳，bdS 的上一拍速度从 0 起。
     let mut cursor = PointCursor {
         prev: (track[0].lat, track[0].lon),
-        prev_time: track[0].time_ms,
+        last_time: track[0].time_ms,
         ..Default::default()
     };
-    let seed = start_ms as u64 ^ 0x9E3779B97F4A7C15;
+    let seed = start_ms as u64 ^ 0x9E37_79B9_7F4A_7C15;
     // 起步窗口的点数：按时间戳数一遍（含末点时间戳），点字段、`queueNum`、
     // `segment_json` 首段、几何压缩共用这一个窗口，不再各自按比例估算。
     let startup = {
@@ -1919,7 +2000,7 @@ pub fn build_points(
         &reserved,
         fixed_strict(),
     );
-    let cp_idxs: Vec<usize> = cp_marks.iter().filter_map(|m| m.index()).collect();
+    let cp_idxs: Vec<usize> = cp_marks.iter().filter_map(MarkMatch::index).collect();
     // 命中下标必须两两不同：`type=2` 只标一个采样点，两个点位落到同一个
     // 下标就会被 `contains` 合并成一次标记，App 详情页于是少画一个点。
     if scheme == PointTypeScheme::WithCheckpointMarks {
@@ -2010,6 +2091,11 @@ pub fn build_points(
 /// `loc_items` 必须是 [`build_points`] 的产物，并且会被原样放进
 /// [`Submission::points`]——一个字节都不重算。`flow::dry_run` 拿这份做自检，
 /// `flow::run_full` 把同一份提交并上传 OBS，所以「自检校验的 == 上传的」。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn build_from_points(
     params: &SubmitParams,
     points: &[TrackPoint],
@@ -2035,7 +2121,7 @@ pub fn build_from_points(
         && params.total_time_sec >= params.sel_run_time_sec;
     let un_complete_reason = if complete { 0 } else { 10 };
     let avg_step_freq = if params.total_time_sec > 0 {
-        (params.total_steps as f64 * 60.0 / params.total_time_sec as f64).round() as i64
+        (f64::from(params.total_steps) * 60.0 / params.total_time_sec as f64).round() as i64
     } else {
         0
     };
@@ -2162,83 +2248,80 @@ pub fn build_from_points(
     let signature = sport_signature(&sign_fields);
     let canonical = crate::crypto::sign::canonical_string(&sign_fields);
 
-    let save_record = json!({
-        "address": "",
+    // 报文主体走 `SubmitBodyWire`（#38 第二层）：字段名、顺序、类型都在
+    // protocol crate 里定义，这里只填值。签名串与 body 的字段集合不是同一个
+    // （签名侧 `goalId` 是字符串 "null"，body 侧是 JSON null），两边都从这里派生。
+    let save_record = SubmitBodyWire {
+        address: String::new(),
         // 轨迹不进 body：真机发空串，点集只走 OBS 的 run_data。
         //
         // 详情接口对这类提交一律回 allLocJson=null、jsonFromObs=1（实测 50/50），
         // 所以塞不塞点都不会让详情带回坐标。发空串是为了跟真机报文一致，
-        // 少一个可能被判「非真机」的差异字段。
-        // App 拿 jsonFromObs=1 之后到底会不会去 OBS 拉，见 docs/notes/TRAJECTORY-DISPLAY.md
-        // 的「未定项」——那里有两个互斥候选，尚未做对照实验。
-        "allLocJson": String::new(),
-        "avgPower": avg_power,
-        "avgStepFreq": avg_step_freq,
-        "calorie": calorie,
-        "complete": complete,
-        "errorCode": 0,
-        "faceCheck": 0,
-        "fivePointJson": five_pt_json,
-        "geeToken": gee_token,
-        "getPrize": false,
-        "goalId": Value::Null,
+        // 少一个可能被判「非真机」的差异字段。App 拿 jsonFromObs=1 之后到底
+        // 会不会去 OBS 拉，见 docs/notes/TRAJECTORY-DISPLAY.md 的「未定项」。
+        all_loc_json: String::new(),
+        avg_power,
+        avg_step_freq,
+        calorie,
+        complete,
+        error_code: 0,
+        face_check: 0,
+        five_point_json: five_pt_json,
+        gee_token,
+        get_prize: false,
+        goal_id: None,
         // 真机走 Gson serializeNulls，`prizeName` 虽然没值也会出现在报文里。
-        // 缺字段和 null 对服务端的解析不是一回事（脱壳确认这条在 7.4.0/7.4.20 都有）。
-        "prizeName": Value::Null,
-        "isUpload": false,
-        "latitude": points[0].lat,
-        "longitude": points[0].lon,
+        // 缺字段和 null 对服务端的解析不是一回事（脱壳确认 7.4.0/7.4.20 都有）。
+        prize_name: None,
+        is_upload: false,
+        latitude: points[0].lat,
+        longitude: points[0].lon,
         // 服务端从策略里取，客户端传 0
-        "maxRunTime": 0,
-        "minSteps": 0,
-        "policy": params.policy,
-        "recordUrl": "",
-        "roomId": 0,
+        max_run_time: 0,
+        min_steps: 0,
+        policy: params.policy.clone(),
+        record_url: String::new(),
+        room_id: 0,
         // 顶层**不发** `runAreaId`：7.4.21 的 `UploadFormatEntity` 47 个字段里
         // 没有它，只有 `fivePointJson` envelope（`PointJsonEntity`）那一层有。
-        // 早先发真实 id 的依据是「伊木郎 11-11 那条 App 显示 5 个点」，但那条
-        // 没配截图做对照，不足以证明顶层需要它。
-        // 真机 `CreditRunPIml.setSegmentJson` 算完反作弊（useMobilityTools/status）
-        // 后把 segmentJson 清成空串，实际**上传空串**，不是空数组。
-        // 依据：对 7.4.20 真 dex 的脱壳确认（JustLikeCheese fork 3616b217，
-        // 被动 /proc/mem carve，反作弊未触发）；7.4.0 同构。
-        // 我们原来发 `"[]"`——语义相同但字节不同，服务端若按字符串判会不一致。
-        "segmentJson": "",
-        "selDistance": params.sel_distance_m,
-        "selRunTime": params.sel_run_time_sec,
-        "selectedUnid": params.unid,
+        //
+        // 真机 `CreditRunPIml.setSegmentJson` 算完反作弊后把 segmentJson 清成
+        // 空串，实际**上传空串**，不是空数组（对 7.4.20 真 dex 的脱壳确认）。
+        segment_json: String::new(),
+        sel_distance: params.sel_distance_m,
+        sel_run_time: params.sel_run_time_sec,
+        selected_unid: params.unid.clone(),
         // 两份脱壳证据冲突，**不要**按单份改：
-        // - JustLikeCheese fork 3616b217（7.4.20 真机 /proc/mem carve）：true
-        // - Inverx FridaDump（7.4.20，8 dex 明文主体，见
-        //   docs/notes/FRIDADUMP-7420-CHECK.md）：全量只有一个 setMore 调用点，
-        //   在 mvi/run/mode/RunHistoryDetailPImpl 的**补传**路径，取值来自
-        //   服务端 bean.isMore()；正常运行路径（CreditRunPIml/BaseRunPImpl 的
-        //   getUploadJson）里没有写入，字段保持 boolean 默认 false。
-        // 该包的盲区是 classes7 有 2,354 个 com/zjwh 方法被抽成 native
-        // （libnesec VM），写入点可能就在里面。先保持 true，等一次真机报文定案。
-        "more": true,
-        "originalSign": crate::crypto::sign::original_sign(&sign_fields),
-        "signature": signature,
-        "speed": speed_val,
-        "speedPerTenSec": speed_arr,
-        "sportType": params.sport_type,
-        "startTime": params.start_time_ms,
-        "status": 0,
-        "stepsPerTenSec": step_arr,
-        "stopTime": params.stop_time_ms,
-        "themeId": 0,
-        "totalAscent": total_ascent,
-        "totalDis": params.total_distance_m,
-        "totalSteps": params.total_steps,
-        "totalTime": params.total_time_sec,
-        "uid": params.uid,
-        "unCompleteReason": un_complete_reason,
-        "unauthorized": 0,
-        "useMobilityTools": 0,
-        "uuid": params.uuid,
-        "validDis": params.total_distance_m,
-        "validTime": params.total_time_sec,
-    });
+        // - JustLikeCheese fork 3616b217（7.4.20 /proc/mem carve）：true
+        // - Inverx FridaDump（7.4.20，8 dex 明文，见 FRIDADUMP-7420-CHECK.md）：
+        //   全量只有一个 setMore 调用点，在补传路径，取值来自服务端 bean.isMore()；
+        //   正常运行路径里没有写入，字段保持默认 false。该包盲区是 classes7 有
+        //   2,354 个 com/zjwh 方法被抽成 native，写入点可能就在里面。
+        //   先保持 true，等一次真机报文定案。
+        more: true,
+        original_sign: crate::crypto::sign::original_sign(&sign_fields),
+        signature,
+        speed: speed_val,
+        speed_per_ten_sec: speed_arr,
+        sport_type: params.sport_type,
+        start_time: params.start_time_ms,
+        status: 0,
+        steps_per_ten_sec: step_arr,
+        stop_time: params.stop_time_ms,
+        theme_id: 0,
+        total_ascent,
+        total_dis: params.total_distance_m,
+        total_steps: params.total_steps,
+        total_time: params.total_time_sec,
+        uid: params.uid.clone(),
+        un_complete_reason,
+        unauthorized: 0,
+        use_mobility_tools: 0,
+        uuid: params.uuid.clone(),
+        valid_dis: params.total_distance_m,
+        valid_time: params.total_time_sec,
+    }
+    .to_value();
 
     // 真正的 objectKey 要等提交返回 rrid 才能算，这里先给出 detail key 的雏形
     let object_key = crate::api::obs::detail_key(params.start_time_ms, &params.uuid);
@@ -2279,7 +2362,7 @@ mod tests {
     pub(super) fn test_sim(p: &SubmitParams, pts: &[TrackPoint]) -> crate::track::SimResult {
         let _ = p;
         let n = (p.total_time_sec / 10).max(1) as usize;
-        let per = (p.total_steps.max(0) as f64 / n as f64).ceil() as i32;
+        let per = (f64::from(p.total_steps.max(0)) / n as f64).ceil() as i32;
         // 桶的 `queueNum` 与点位同一条 floor 分区，`su` 用**桶**自己的起步窗口
         // （`startup_sec/10` 整桶截断），不是点位那个 `su`。
         let su = crate::track::buckets::bucket_startup(p.total_time_sec);
@@ -2411,15 +2494,15 @@ mod tests {
 
     fn points() -> Vec<TrackPoint> {
         let n = 200;
-        let step = 720_000 / (n - 1) as i64;
+        let step = 720_000 / i64::from(n - 1);
         (0..n)
             .map(|i| TrackPoint {
-                lat: 30.5 + i as f64 * 1e-5,
+                lat: 30.5 + f64::from(i) * 1e-5,
                 lon: 104.0,
                 time_ms: if i == n - 1 {
                     1_730_000_000_000 + 720_000
                 } else {
-                    1_730_000_000_000 + i as i64 * step
+                    1_730_000_000_000 + i64::from(i) * step
                 },
             })
             .collect()
@@ -3037,9 +3120,9 @@ mod tests {
         let pts: Vec<TrackPoint> = (0..n)
             .map(|i| {
                 tp(
-                    31.2304 + i as f64 * 1e-5,
+                    31.2304 + f64::from(i) * 1e-5,
                     101.4737,
-                    1_790_000_000_000 + i as i64 * 5000,
+                    1_790_000_000_000 + i64::from(i) * 5000,
                 )
             })
             .collect();
@@ -3186,9 +3269,9 @@ mod tests {
         let pts: Vec<TrackPoint> = (0..300)
             .map(|i| {
                 tp(
-                    31.2304 + i as f64 * 6.0e-5,
+                    31.2304 + f64::from(i) * 6.0e-5,
                     101.4737,
-                    1_790_000_000_000 + i as i64 * 5000,
+                    1_790_000_000_000 + i64::from(i) * 5000,
                 )
             })
             .collect();
@@ -3274,9 +3357,9 @@ mod tests {
         let n = 400;
         (0..n)
             .map(|i| TrackPoint {
-                lat: 31.2304 + i as f64 * 5.0 / 111_320.0,
+                lat: 31.2304 + f64::from(i) * 5.0 / 111_320.0,
                 lon: 101.4737,
-                time_ms: 1_790_000_000_000 + i as i64 * 1800,
+                time_ms: 1_790_000_000_000 + i64::from(i) * 1800,
             })
             .collect()
     }
@@ -3314,7 +3397,8 @@ mod tests {
                 .and_then(|x| x.as_i64());
             if let Some(v) = v {
                 assert_eq!(
-                    v, want.steps_num as i64,
+                    v,
+                    i64::from(want.steps_num),
                     "第 {i} 桶步数不一致：报文 {v} vs sim {}",
                     want.steps_num
                 );
@@ -3372,9 +3456,9 @@ mod tests {
     fn track_verify_roundtrip_tests() -> Vec<TrackPoint> {
         (0..400)
             .map(|i| TrackPoint {
-                lat: 31.2304 + i as f64 * 5.0 / 111_320.0,
+                lat: 31.2304 + f64::from(i) * 5.0 / 111_320.0,
                 lon: 101.4737,
-                time_ms: 1_790_000_000_000 + i as i64 * 1800,
+                time_ms: 1_790_000_000_000 + i64::from(i) * 1800,
             })
             .collect()
     }
@@ -3471,9 +3555,9 @@ mod tests {
         };
         let t: Vec<TrackPoint> = (0..400)
             .map(|i| TrackPoint {
-                lat: 31.2304 + i as f64 * 5.0 / 111_320.0,
+                lat: 31.2304 + f64::from(i) * 5.0 / 111_320.0,
                 lon: 101.4737,
-                time_ms: 1_790_000_000_000 + i as i64 * 1800,
+                time_ms: 1_790_000_000_000 + i64::from(i) * 1800,
             })
             .collect();
         let sim = test_sim(&p, &t);
@@ -3641,7 +3725,7 @@ mod tests {
         let sub = build(&p, &t, &[], &sim).unwrap();
         let arr: Vec<serde_json::Value> = sub.points.clone();
         // 真机点位里没有 steps 字段，圈步数由总步数按里程分配
-        let laps = build_laps_from_points(&arr, p.start_time_ms, p.total_steps as i64);
+        let laps = build_laps_from_points(&arr, p.start_time_ms, i64::from(p.total_steps));
 
         assert_eq!(laps.len(), 3, "2400m 应切 3 圈，实际 {}", laps.len());
         let sum_d: f64 = laps.iter().map(|l| l["distance"].as_f64().unwrap()).sum();
@@ -3657,9 +3741,37 @@ mod tests {
         );
         // 圈步数累加必须等于 totalSteps（末圈正好落在终点，没有余数）
         let sum_steps: i64 = laps.iter().map(|l| l["step"].as_i64().unwrap()).sum();
-        assert_eq!(sum_steps, p.total_steps as i64, "圈步数和应等于总步数");
+        assert_eq!(sum_steps, i64::from(p.total_steps), "圈步数和应等于总步数");
         assert_eq!(laps[0]["lapIndex"], 1);
         assert_eq!(laps[2]["lapIndex"], 3);
+        // #76：一圈 1000m 跑 350s，avgPace 必须是 350（秒/公里），App 才能
+        // 格式化成 5'50"。发成十进制分钟（5.83）时 App 会显示 0'05"。
+        let lap_pace = laps[0]["avgPace"].as_f64().unwrap();
+        assert!(
+            (lap_pace - 350.0).abs() < 1.0,
+            "avgPace 应为秒/公里（≈350），实际 {lap_pace}"
+        );
+    }
+
+    /// #76 的取证：`avgPace` 必须是秒/公里，不是十进制分钟。上面那条钉住的是
+    /// 整圈正好 1000m 的情形，这里用一个非整圈对照，防止有人把「小数分钟」
+    /// 又改回去时测试跟着一起漂。
+    #[test]
+    fn lap_pace_is_seconds_per_km_not_minutes() {
+        let pts = vec![
+            json!({"totalDis": 0.0, "totalTime": 0.0, "bdA": 100.0}),
+            json!({"totalDis": 1000.0, "totalTime": 436.0, "bdA": 101.0}),
+            json!({"totalDis": 2000.0, "totalTime": 872.0, "bdA": 102.0}),
+        ];
+        let laps = build_laps_from_points(&pts, 1_790_000_000_000, 2000);
+        assert_eq!(laps.len(), 2);
+        for lap in &laps {
+            let pace = lap["avgPace"].as_f64().unwrap();
+            assert!(
+                (pace - 436.0).abs() < 1.0,
+                "7'16\"/km 应发 436 秒，实际 {pace}（若是 7.27 则又退回了十进制分钟）"
+            );
+        }
     }
 
     #[test]
@@ -3690,7 +3802,8 @@ mod tests {
         let expect = total_ascent_from_points(&arr);
         let declared = sub.save_record["totalAscent"].as_i64().unwrap();
         assert_eq!(
-            declared, expect as i64,
+            declared,
+            i64::from(expect),
             "报文的 totalAscent 与点位反算值不一致"
         );
         // pace 的地点派生海拔自带缓坡，2000m 上必须有非零爬升
@@ -3698,13 +3811,13 @@ mod tests {
         // 圈爬升是逐点累加（真机每公里 ~55m），总爬升是平滑后累加（真机
         // 17~22m）——这两个口径本来就不一致，App 那边也是分开算的。
         // 只要求前者不小于后者：平滑只会削掉噪声，不该凭空造出爬升。
-        let laps = build_laps_from_points(&arr, p.start_time_ms, p.total_steps as i64);
+        let laps = build_laps_from_points(&arr, p.start_time_ms, i64::from(p.total_steps));
         let lap_sum: f64 = laps
             .iter()
             .map(|l| l["elevationGain"].as_f64().unwrap())
             .sum();
         assert!(
-            (expect as f64) <= lap_sum,
+            f64::from(expect) <= lap_sum,
             "平滑后的总爬升 {expect} 不应超过逐点累加的圈爬升和 {lap_sum}"
         );
         // 上报值也必须出现在签名参与字段里（否则服务端算签名会不一致）
@@ -3756,18 +3869,23 @@ mod tests {
         let n = 300;
         (0..n)
             .map(|i| TrackPoint {
-                lat: 31.2304 + i as f64 * 2000.0 / (n - 1) as f64 / 111_320.0,
+                lat: 31.2304 + f64::from(i) * 2000.0 / f64::from(n - 1) / 111_320.0,
                 lon: 101.4737,
-                time_ms: 1_790_000_000_000 + i as i64 * 720_000 / (n - 1) as i64,
+                time_ms: 1_790_000_000_000 + i64::from(i) * 720_000 / i64::from(n - 1),
             })
             .collect()
     }
 
-    /// 提交体三个字节级字段：真机脱壳确认的形态，别改回去。
+    /// 提交体三个字节级字段的形态，别改回去。
     ///
-    /// 依据：JustLikeCheese fork `3616b217`/`b974617e`（7.4.20 真 dex 脱壳，
-    /// 被动 /proc/mem carve）。`segmentJson` 是空串不是 `"[]"`、`more` 是 true、
+    /// `segmentJson` 与 `prizeName` 的依据是 JustLikeCheese fork `3616b217` /
+    /// `b974617e`（7.4.20 真 dex 脱壳，被动 /proc/mem carve）：空串不是 `"[]"`，
     /// `prizeName` 走 Gson serializeNulls 所以有键无值。
+    ///
+    /// `more` 是 `true`，但**两份证据冲突**：Inverx FridaDump（8 dex 明文主体，
+    /// 见 `docs/notes/FRIDADUMP-7420-CHECK.md`）在正常运行路径上找不到写入点，
+    /// 字段保持 boolean 默认 `false`；该包的盲区是 2,354 个 `com/zjwh` 方法被抽成
+    /// native。这里保留 `true`，等一次真机报文定案——改之前先看那份笔记。
     #[test]
     fn submit_body_matches_unpacked_7420_shape() {
         let p = params_audit_tests();
@@ -4164,9 +4282,9 @@ mod tests {
         let total_m = 1683.0;
         (0..n)
             .map(|i| TrackPoint {
-                lat: 47.3801 + (i as f64) * (total_m / (n - 1) as f64) / 111_320.0,
+                lat: 47.3801 + f64::from(i) * (total_m / f64::from(n - 1)) / 111_320.0,
                 lon: 103.9521,
-                time_ms: REAL_FLAG + (i as i64) * (555_000 / (n - 1) as i64),
+                time_ms: REAL_FLAG + i64::from(i) * (555_000 / i64::from(n - 1)),
             })
             .collect()
     }
@@ -4182,120 +4300,120 @@ mod tests {
     /// 因为 `point_json_full` 出口会再 BD-09 → GCJ-02 转一次。
     #[rustfmt::skip]
     const REAL_POINTS: [(f64, f64, i64, f64, f64, f64, f64); 114] = [
-    (47.38012824076674, 103.95210748142215, 0, 0.0, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 0, 0.0, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 3, 0.0, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 8, 0.0, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 13, 0.0, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 18, 4.0, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 23, 4.0, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 28, 4.0, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 33, 4.0, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 38, 4.0, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 43, 4.0, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 48, 5.6, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 53, 7.199999999999999, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 58, 7.199999999999999, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 63, 9.6, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 68, 10.4, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 73, 12.000000000000002, 0.0, 0.0, 0.0),
-    (47.38012824076674, 103.95210748142215, 78, 13.600000000000003, 0.0, 0.0, 0.0),
-    (47.38004459827185, 103.95195709567511, 83, 18.400000000000006, 97.77, 0.17, 0.93),
-    (47.379999039181, 103.9516680425907, 88, 40.74569931030274, 3.73, 4.47, 2.75),
-    (47.37992001218835, 103.95131048842643, 93, 69.06515731811524, 2.94, 5.66, 4.55),
-    (47.379799473023425, 103.95103981171661, 98, 93.45792427062989, 3.42, 4.88, 4.89),
-    (47.37964237087478, 103.95082927820029, 103, 117.04709091186524, 3.53, 4.72, 4.57),
-    (47.379445154272005, 103.9505619379944, 108, 146.81432189941407, 2.8, 5.95, 5.16),
-    (47.37937624609859, 103.95025953860996, 113, 170.8380397796631, 3.47, 4.81, 5.5),
-    (47.379369104769054, 103.95000059010816, 118, 190.35163917541504, 4.27, 3.9, 4.53),
-    (47.37934393353767, 103.94991037309497, 123, 197.6985339164734, 11.34, 1.47, 2.8),
-    (47.3793326133789, 103.95010249220806, 128, 212.2187460899353, 5.74, 2.91, 2.03),
-    (47.37941983988595, 103.95039486789193, 133, 236.275009059906, 3.46, 4.81, 3.34),
-    (47.379542224820064, 103.95076577610881, 138, 267.3415545463562, 2.68, 6.21, 5.1),
-    (47.37972274099764, 103.95101640960726, 143, 294.8920420646667, 3.02, 5.51, 5.52),
-    (47.37983980828289, 103.95121357315197, 148, 314.6361826896667, 4.22, 3.95, 4.56),
-    (47.37993532957078, 103.95147756550875, 153, 337.1730803489685, 3.7, 4.51, 4.12),
-    (47.380029344151495, 103.95182510063974, 158, 365.3512457847595, 2.96, 5.64, 4.8),
-    (47.38004335961603, 103.95218265472106, 163, 392.317884349823, 3.09, 5.39, 5.21),
-    (47.38001730126829, 103.9525051216446, 168, 416.7699011802673, 3.41, 4.89, 4.97),
-    (47.379947846406, 103.95279918249634, 173, 440.2191428184509, 3.55, 4.69, 4.64),
-    (47.379928208451766, 103.95298966026704, 178, 454.72623052597044, 5.74, 2.9, 3.78),
-    (47.38002691942443, 103.95317013328282, 183, 472.19400968551633, 4.77, 3.49, 3.38),
-    (47.380207009573866, 103.95319021271101, 188, 492.2761134147644, 4.15, 4.02, 3.77),
-    (47.380357081435115, 103.95320527467096, 193, 509.00183668136594, 4.98, 3.35, 3.5),
-    (47.38045542973894, 103.95319860658141, 198, 519.9491890907287, 7.61, 2.19, 2.55),
-    (47.38047041129054, 103.9531869125671, 203, 521.8334328174591, 44.09, 0.38, 1.09),
-    (47.380478743747865, 103.95318524297409, 208, 522.768448972702, 88.65, 0.19, 0.0),
-    (47.38045864403342, 103.95313678342555, 213, 527.0472280025482, 19.47, 0.86, 0.5),
-    (47.380346913221715, 103.95312005668332, 218, 539.5347987651825, 6.67, 2.5, 1.54),
-    (47.38017854173231, 103.95312504275863, 223, 558.2606193065643, 4.45, 3.75, 2.81),
-    (47.38003020183168, 103.95314339926095, 228, 574.813069486618, 5.03, 3.31, 3.25),
-    (47.379881981961425, 103.95322357954777, 233, 592.3652640819549, 4.75, 3.51, 3.19),
-    (47.37983540593643, 103.95327704153232, 238, 598.9246684551239, 12.7, 1.31, 2.13),
-    (47.37983708607756, 103.95328372547847, 243, 599.4614873170852, 154.32, 0.11, 0.57),
-    (47.37983708607756, 103.95328372547847, 248, 599.4614873170852, 0.0, 0.0, 0.0),
-    (47.37981712914218, 103.95330878614308, 253, 602.3743739366531, 57.08, 0.29, 0.43),
-    (47.37969364366418, 103.95324861348618, 258, 616.8334899187088, 5.76, 2.89, 1.62),
-    (47.37944176564769, 103.95317672433285, 263, 645.3593096971512, 2.92, 5.71, 3.7),
-    (47.37918338125551, 103.9531883798256, 268, 674.1037459611892, 2.9, 5.75, 5.16),
-    (47.37890828318055, 103.95317831082875, 273, 704.7026534318924, 2.72, 6.12, 5.65),
-    (47.378654818982575, 103.95314819435438, 278, 732.9776683092117, 2.95, 5.66, 5.71),
-    (47.37842470124285, 103.95312142343492, 283, 758.6448703050613, 3.25, 5.13, 5.15),
-    (47.378237997258346, 103.95312974842226, 288, 779.414870762825, 4.01, 4.16, 4.35),
-    (47.37809133064749, 103.95315144700936, 293, 795.8050914049148, 5.08, 3.28, 3.45),
-    (47.37793941317281, 103.95304448515735, 298, 814.5192504167557, 4.45, 3.74, 3.42),
-    (47.37782892645044, 103.95280887250826, 303, 836.0987220048904, 3.86, 4.32, 4.11),
-    (47.37776178758178, 103.95257326975708, 308, 855.3457179307937, 4.33, 3.85, 4.05),
-    (47.37773953299092, 103.95226917310016, 313, 878.3766017198562, 3.62, 4.61, 4.2),
-    (47.37775224761448, 103.95194169589243, 318, 903.075141453743, 3.37, 4.94, 4.71),
-    (47.37779177281747, 103.95168440120226, 323, 922.9409060716629, 4.19, 3.97, 4.32),
-    (47.37783801299064, 103.951450501754, 328, 941.2879958391189, 4.54, 3.67, 3.78),
-    (47.37790596245912, 103.95123498681973, 333, 959.1883330583572, 4.65, 3.58, 3.64),
-    (47.3779689184744, 103.95102281510763, 338, 976.630597615242, 4.78, 3.49, 3.52),
-    (47.37799523305369, 103.95082901773844, 343, 991.5133614778518, 5.6, 2.98, 3.2),
-    (47.37803315745767, 103.95060181082663, 348, 1009.1333356142044, 4.73, 3.52, 3.04),
-    (47.3780978624657, 103.95043141327744, 353, 1023.8433251619339, 5.67, 2.94, 3.12),
-    (47.37821609173147, 103.95035625258654, 358, 1038.156199002266, 5.82, 2.86, 3.05),
-    (47.378311027084564, 103.95030614818371, 363, 1049.3664260149003, 7.43, 2.24, 2.76),
-    (47.378414267668965, 103.9502393388426, 368, 1061.9000706911088, 6.65, 2.51, 2.53),
-    (47.3785190992705, 103.95013076424917, 373, 1076.137836956978, 5.85, 2.85, 2.67),
-    (47.378762261656384, 103.94999882355316, 378, 1104.9436021089555, 2.89, 5.76, 4.0),
-    (47.37897025403889, 103.94977833652383, 383, 1133.412977719307, 2.93, 5.69, 5.33),
-    (47.379121731277806, 103.94964972512601, 388, 1152.8418164491654, 4.29, 3.89, 4.52),
-    (47.379254948875776, 103.94956454666817, 393, 1168.9837384462357, 5.16, 3.23, 3.36),
-    (47.37931361587675, 103.94973996716168, 398, 1183.715115094185, 5.65, 2.95, 2.97),
-    (47.37932083675729, 103.95004401854634, 403, 1206.6226563692094, 3.64, 4.58, 3.43),
-    (47.37935136138456, 103.95032636041779, 408, 1228.150755429268, 3.87, 4.31, 4.0),
-    (47.37943507757987, 103.95052184039402, 413, 1245.5660062074662, 4.78, 3.48, 3.7),
-    (47.37955553723255, 103.95075241271523, 418, 1267.4934048891068, 3.8, 4.39, 3.71),
-    (47.37967592131991, 103.95094122034827, 423, 1287.0199589967729, 4.27, 3.91, 3.62),
-    (47.37977624501615, 103.9510999538336, 428, 1303.3689065217973, 5.1, 3.27, 3.04),
-    (47.37983824726949, 103.9512703778082, 433, 1317.9356398820878, 5.72, 2.91, 2.91),
-    (47.379912011549344, 103.95148925710512, 438, 1336.3442244768144, 4.53, 3.68, 3.23),
-    (47.379944010926124, 103.95166135080007, 443, 1349.781482243538, 6.2, 2.69, 3.09),
-    (47.37996765992677, 103.95182509088285, 448, 1362.3874259233476, 6.61, 2.52, 2.57),
-    (47.37999795316086, 103.95197546709275, 453, 1374.2002606630326, 7.05, 2.36, 2.3),
-    (47.3800015698135, 103.95212416951877, 458, 1385.4038443803788, 7.43, 2.24, 2.13),
-    (47.38003986958711, 103.95210078419349, 463, 1390.0122256517411, 18.08, 0.92, 1.65),
-    (47.38000768395106, 103.95183178036123, 468, 1410.5802836656571, 4.05, 4.11, 2.34),
-    (47.37996705859001, 103.95150597337364, 473, 1435.5239768266679, 3.34, 4.99, 4.07),
-    (47.379859767198845, 103.95118851537894, 478, 1462.2385306596757, 3.12, 5.34, 4.91),
-    (47.379740921238074, 103.95093120640365, 483, 1485.6902556657792, 3.55, 4.69, 4.91),
-    (47.37958377981886, 103.95069895528664, 488, 1510.411063694954, 3.37, 4.95, 4.87),
-    (47.37942487812637, 103.95041491653765, 493, 1538.1523699998857, 3.0, 5.55, 5.16),
-    (47.379355938133834, 103.95009414276961, 498, 1563.4922461748124, 3.29, 5.07, 5.02),
-    (47.379360535166235, 103.94987195178939, 503, 1580.2298484086991, 4.98, 3.35, 4.0),
-    (47.37936009042946, 103.94962637466223, 508, 1598.720561528206, 4.5, 3.7, 3.32),
-    (47.37938471822801, 103.9494158866584, 513, 1614.8040328264237, 5.18, 3.22, 3.1),
-    (47.379296404744096, 103.94944093112562, 518, 1624.8034615755082, 8.33, 2.0, 2.34),
-    (47.379305083779094, 103.94963137770927, 521, 1639.1755271196366, 5.8, 2.88, 2.33),
-    (47.37932033285804, 103.94976669770541, 526, 1649.5045380830766, 8.07, 2.07, 2.42),
-    (47.37932888979794, 103.94988865283285, 531, 1658.7362790346147, 9.02, 1.85, 1.93),
-    (47.37935418569678, 103.9500473650592, 536, 1671.0130334138871, 6.79, 2.46, 1.92),
-    (47.37936940642633, 103.95016598191214, 541, 1680.103196644783, 9.16, 1.82, 1.76),
-    (47.37937781542679, 103.95020607844538, 546, 1683.2637322187425, 26.29, 0.63, 1.02),
-    (47.3793728170545, 103.95020774829058, 551, 1683.8335697293282, 146.2, 0.11, 0.0),
-    (47.37937447808701, 103.95020440728243, 555, 1683.8335697293282, 260.42, 0.06, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 0, 0.0, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 0, 0.0, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 3, 0.0, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 8, 0.0, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 13, 0.0, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 18, 4.0, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 23, 4.0, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 28, 4.0, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 33, 4.0, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 38, 4.0, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 43, 4.0, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 48, 5.6, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 53, 7.199_999_999_999_999, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 58, 7.199_999_999_999_999, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 63, 9.6, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 68, 10.4, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 73, 12.000_000_000_000_002, 0.0, 0.0, 0.0),
+    (47.380_128_240_766_74, 103.952_107_481_422_15, 78, 13.600_000_000_000_003, 0.0, 0.0, 0.0),
+    (47.380_044_598_271_85, 103.951_957_095_675_11, 83, 18.400_000_000_000_006, 97.77, 0.17, 0.93),
+    (47.379_999_039_181, 103.951_668_042_590_7, 88, 40.745_699_310_302_74, 3.73, 4.47, 2.75),
+    (47.379_920_012_188_35, 103.951_310_488_426_43, 93, 69.065_157_318_115_24, 2.94, 5.66, 4.55),
+    (47.379_799_473_023_425, 103.951_039_811_716_61, 98, 93.457_924_270_629_89, 3.42, 4.88, 4.89),
+    (47.379_642_370_874_78, 103.950_829_278_200_29, 103, 117.047_090_911_865_24, 3.53, 4.72, 4.57),
+    (47.379_445_154_272_005, 103.950_561_937_994_4, 108, 146.814_321_899_414_07, 2.8, 5.95, 5.16),
+    (47.379_376_246_098_59, 103.950_259_538_609_96, 113, 170.838_039_779_663_1, 3.47, 4.81, 5.5),
+    (47.379_369_104_769_054, 103.950_000_590_108_16, 118, 190.351_639_175_415_04, 4.27, 3.9, 4.53),
+    (47.379_343_933_537_67, 103.949_910_373_094_97, 123, 197.698_533_916_473_4, 11.34, 1.47, 2.8),
+    (47.379_332_613_378_9, 103.950_102_492_208_06, 128, 212.218_746_089_935_3, 5.74, 2.91, 2.03),
+    (47.379_419_839_885_95, 103.950_394_867_891_93, 133, 236.275_009_059_906, 3.46, 4.81, 3.34),
+    (47.379_542_224_820_064, 103.950_765_776_108_81, 138, 267.341_554_546_356_2, 2.68, 6.21, 5.1),
+    (47.379_722_740_997_64, 103.951_016_409_607_26, 143, 294.892_042_064_666_7, 3.02, 5.51, 5.52),
+    (47.379_839_808_282_89, 103.951_213_573_151_97, 148, 314.636_182_689_666_7, 4.22, 3.95, 4.56),
+    (47.379_935_329_570_78, 103.951_477_565_508_75, 153, 337.173_080_348_968_5, 3.7, 4.51, 4.12),
+    (47.380_029_344_151_495, 103.951_825_100_639_74, 158, 365.351_245_784_759_5, 2.96, 5.64, 4.8),
+    (47.380_043_359_616_03, 103.952_182_654_721_06, 163, 392.317_884_349_823, 3.09, 5.39, 5.21),
+    (47.380_017_301_268_29, 103.952_505_121_644_6, 168, 416.769_901_180_267_3, 3.41, 4.89, 4.97),
+    (47.379_947_846_406, 103.952_799_182_496_34, 173, 440.219_142_818_450_9, 3.55, 4.69, 4.64),
+    (47.379_928_208_451_766, 103.952_989_660_267_04, 178, 454.726_230_525_970_44, 5.74, 2.9, 3.78),
+    (47.380_026_919_424_43, 103.953_170_133_282_82, 183, 472.194_009_685_516_33, 4.77, 3.49, 3.38),
+    (47.380_207_009_573_866, 103.953_190_212_711_01, 188, 492.276_113_414_764_4, 4.15, 4.02, 3.77),
+    (47.380_357_081_435_115, 103.953_205_274_670_96, 193, 509.001_836_681_365_94, 4.98, 3.35, 3.5),
+    (47.380_455_429_738_94, 103.953_198_606_581_41, 198, 519.949_189_090_728_7, 7.61, 2.19, 2.55),
+    (47.380_470_411_290_54, 103.953_186_912_567_1, 203, 521.833_432_817_459_1, 44.09, 0.38, 1.09),
+    (47.380_478_743_747_865, 103.953_185_242_974_09, 208, 522.768_448_972_702, 88.65, 0.19, 0.0),
+    (47.380_458_644_033_42, 103.953_136_783_425_55, 213, 527.047_228_002_548_2, 19.47, 0.86, 0.5),
+    (47.380_346_913_221_715, 103.953_120_056_683_32, 218, 539.534_798_765_182_5, 6.67, 2.5, 1.54),
+    (47.380_178_541_732_31, 103.953_125_042_758_63, 223, 558.260_619_306_564_3, 4.45, 3.75, 2.81),
+    (47.380_030_201_831_68, 103.953_143_399_260_95, 228, 574.813_069_486_618, 5.03, 3.31, 3.25),
+    (47.379_881_981_961_425, 103.953_223_579_547_77, 233, 592.365_264_081_954_9, 4.75, 3.51, 3.19),
+    (47.379_835_405_936_43, 103.953_277_041_532_32, 238, 598.924_668_455_123_9, 12.7, 1.31, 2.13),
+    (47.379_837_086_077_56, 103.953_283_725_478_47, 243, 599.461_487_317_085_2, 154.32, 0.11, 0.57),
+    (47.379_837_086_077_56, 103.953_283_725_478_47, 248, 599.461_487_317_085_2, 0.0, 0.0, 0.0),
+    (47.379_817_129_142_18, 103.953_308_786_143_08, 253, 602.374_373_936_653_1, 57.08, 0.29, 0.43),
+    (47.379_693_643_664_18, 103.953_248_613_486_18, 258, 616.833_489_918_708_8, 5.76, 2.89, 1.62),
+    (47.379_441_765_647_69, 103.953_176_724_332_85, 263, 645.359_309_697_151_2, 2.92, 5.71, 3.7),
+    (47.379_183_381_255_51, 103.953_188_379_825_6, 268, 674.103_745_961_189_2, 2.9, 5.75, 5.16),
+    (47.378_908_283_180_55, 103.953_178_310_828_75, 273, 704.702_653_431_892_4, 2.72, 6.12, 5.65),
+    (47.378_654_818_982_575, 103.953_148_194_354_38, 278, 732.977_668_309_211_7, 2.95, 5.66, 5.71),
+    (47.378_424_701_242_85, 103.953_121_423_434_92, 283, 758.644_870_305_061_3, 3.25, 5.13, 5.15),
+    (47.378_237_997_258_346, 103.953_129_748_422_26, 288, 779.414_870_762_825, 4.01, 4.16, 4.35),
+    (47.378_091_330_647_49, 103.953_151_447_009_36, 293, 795.805_091_404_914_8, 5.08, 3.28, 3.45),
+    (47.377_939_413_172_81, 103.953_044_485_157_35, 298, 814.519_250_416_755_7, 4.45, 3.74, 3.42),
+    (47.377_828_926_450_44, 103.952_808_872_508_26, 303, 836.098_722_004_890_4, 3.86, 4.32, 4.11),
+    (47.377_761_787_581_78, 103.952_573_269_757_08, 308, 855.345_717_930_793_7, 4.33, 3.85, 4.05),
+    (47.377_739_532_990_92, 103.952_269_173_100_16, 313, 878.376_601_719_856_2, 3.62, 4.61, 4.2),
+    (47.377_752_247_614_48, 103.951_941_695_892_43, 318, 903.075_141_453_743, 3.37, 4.94, 4.71),
+    (47.377_791_772_817_47, 103.951_684_401_202_26, 323, 922.940_906_071_662_9, 4.19, 3.97, 4.32),
+    (47.377_838_012_990_64, 103.951_450_501_754, 328, 941.287_995_839_118_9, 4.54, 3.67, 3.78),
+    (47.377_905_962_459_12, 103.951_234_986_819_73, 333, 959.188_333_058_357_2, 4.65, 3.58, 3.64),
+    (47.377_968_918_474_4, 103.951_022_815_107_63, 338, 976.630_597_615_242, 4.78, 3.49, 3.52),
+    (47.377_995_233_053_69, 103.950_829_017_738_44, 343, 991.513_361_477_851_8, 5.6, 2.98, 3.2),
+    (47.378_033_157_457_67, 103.950_601_810_826_63, 348, 1_009.133_335_614_204_4, 4.73, 3.52, 3.04),
+    (47.378_097_862_465_7, 103.950_431_413_277_44, 353, 1_023.843_325_161_933_9, 5.67, 2.94, 3.12),
+    (47.378_216_091_731_47, 103.950_356_252_586_54, 358, 1_038.156_199_002_266, 5.82, 2.86, 3.05),
+    (47.378_311_027_084_564, 103.950_306_148_183_71, 363, 1_049.366_426_014_900_3, 7.43, 2.24, 2.76),
+    (47.378_414_267_668_965, 103.950_239_338_842_6, 368, 1_061.900_070_691_108_8, 6.65, 2.51, 2.53),
+    (47.378_519_099_270_5, 103.950_130_764_249_17, 373, 1_076.137_836_956_978, 5.85, 2.85, 2.67),
+    (47.378_762_261_656_384, 103.949_998_823_553_16, 378, 1_104.943_602_108_955_5, 2.89, 5.76, 4.0),
+    (47.378_970_254_038_89, 103.949_778_336_523_83, 383, 1_133.412_977_719_307, 2.93, 5.69, 5.33),
+    (47.379_121_731_277_806, 103.949_649_725_126_01, 388, 1_152.841_816_449_165_4, 4.29, 3.89, 4.52),
+    (47.379_254_948_875_776, 103.949_564_546_668_17, 393, 1_168.983_738_446_235_7, 5.16, 3.23, 3.36),
+    (47.379_313_615_876_75, 103.949_739_967_161_68, 398, 1_183.715_115_094_185, 5.65, 2.95, 2.97),
+    (47.379_320_836_757_29, 103.950_044_018_546_34, 403, 1_206.622_656_369_209_4, 3.64, 4.58, 3.43),
+    (47.379_351_361_384_56, 103.950_326_360_417_79, 408, 1_228.150_755_429_268, 3.87, 4.31, 4.0),
+    (47.379_435_077_579_87, 103.950_521_840_394_02, 413, 1_245.566_006_207_466_2, 4.78, 3.48, 3.7),
+    (47.379_555_537_232_55, 103.950_752_412_715_23, 418, 1_267.493_404_889_106_8, 3.8, 4.39, 3.71),
+    (47.379_675_921_319_91, 103.950_941_220_348_27, 423, 1_287.019_958_996_772_9, 4.27, 3.91, 3.62),
+    (47.379_776_245_016_15, 103.951_099_953_833_6, 428, 1_303.368_906_521_797_3, 5.1, 3.27, 3.04),
+    (47.379_838_247_269_49, 103.951_270_377_808_2, 433, 1_317.935_639_882_087_8, 5.72, 2.91, 2.91),
+    (47.379_912_011_549_344, 103.951_489_257_105_12, 438, 1_336.344_224_476_814_4, 4.53, 3.68, 3.23),
+    (47.379_944_010_926_124, 103.951_661_350_800_07, 443, 1_349.781_482_243_538, 6.2, 2.69, 3.09),
+    (47.379_967_659_926_77, 103.951_825_090_882_85, 448, 1_362.387_425_923_347_6, 6.61, 2.52, 2.57),
+    (47.379_997_953_160_86, 103.951_975_467_092_75, 453, 1_374.200_260_663_032_6, 7.05, 2.36, 2.3),
+    (47.380_001_569_813_5, 103.952_124_169_518_77, 458, 1_385.403_844_380_378_8, 7.43, 2.24, 2.13),
+    (47.380_039_869_587_11, 103.952_100_784_193_49, 463, 1_390.012_225_651_741_1, 18.08, 0.92, 1.65),
+    (47.380_007_683_951_06, 103.951_831_780_361_23, 468, 1_410.580_283_665_657_1, 4.05, 4.11, 2.34),
+    (47.379_967_058_590_01, 103.951_505_973_373_64, 473, 1_435.523_976_826_667_9, 3.34, 4.99, 4.07),
+    (47.379_859_767_198_845, 103.951_188_515_378_94, 478, 1_462.238_530_659_675_7, 3.12, 5.34, 4.91),
+    (47.379_740_921_238_074, 103.950_931_206_403_65, 483, 1_485.690_255_665_779_2, 3.55, 4.69, 4.91),
+    (47.379_583_779_818_86, 103.950_698_955_286_64, 488, 1_510.411_063_694_954, 3.37, 4.95, 4.87),
+    (47.379_424_878_126_37, 103.950_414_916_537_65, 493, 1_538.152_369_999_885_7, 3.0, 5.55, 5.16),
+    (47.379_355_938_133_834, 103.950_094_142_769_61, 498, 1_563.492_246_174_812_4, 3.29, 5.07, 5.02),
+    (47.379_360_535_166_235, 103.949_871_951_789_39, 503, 1_580.229_848_408_699_1, 4.98, 3.35, 4.0),
+    (47.379_360_090_429_46, 103.949_626_374_662_23, 508, 1_598.720_561_528_206, 4.5, 3.7, 3.32),
+    (47.379_384_718_228_01, 103.949_415_886_658_4, 513, 1_614.804_032_826_423_7, 5.18, 3.22, 3.1),
+    (47.379_296_404_744_096, 103.949_440_931_125_62, 518, 1_624.803_461_575_508_2, 8.33, 2.0, 2.34),
+    (47.379_305_083_779_094, 103.949_631_377_709_27, 521, 1_639.175_527_119_636_6, 5.8, 2.88, 2.33),
+    (47.379_320_332_858_04, 103.949_766_697_705_41, 526, 1_649.504_538_083_076_6, 8.07, 2.07, 2.42),
+    (47.379_328_889_797_94, 103.949_888_652_832_85, 531, 1_658.736_279_034_614_7, 9.02, 1.85, 1.93),
+    (47.379_354_185_696_78, 103.950_047_365_059_2, 536, 1_671.013_033_413_887_1, 6.79, 2.46, 1.92),
+    (47.379_369_406_426_33, 103.950_165_981_912_14, 541, 1_680.103_196_644_783, 9.16, 1.82, 1.76),
+    (47.379_377_815_426_79, 103.950_206_078_445_38, 546, 1_683.263_732_218_742_5, 26.29, 0.63, 1.02),
+    (47.379_372_817_054_5, 103.950_207_748_290_58, 551, 1_683.833_569_729_328_2, 146.2, 0.11, 0.0),
+    (47.379_374_478_087_01, 103.950_204_407_282_43, 555, 1_683.833_569_729_328_2, 260.42, 0.06, 0.0),
     ];
 
     /// 逐点对拍：拿真机的**坐标 + 时间戳**造一条同形轨迹，我们生成的
@@ -4502,8 +4620,8 @@ mod tests {
         let sim = test_sim(&p, &t);
         let sub = build(&p, &t, &[], &sim).expect("build");
         let pts = sub.points.clone();
-        let segs = build_segments_from_points(&pts, p.start_time_ms, p.total_steps as i64);
-        let laps = build_laps_from_points(&pts, p.start_time_ms, p.total_steps as i64);
+        let segs = build_segments_from_points(&pts, p.start_time_ms, i64::from(p.total_steps));
+        let laps = build_laps_from_points(&pts, p.start_time_ms, i64::from(p.total_steps));
         (p, t, pts, segs, laps)
     }
 
@@ -4522,7 +4640,7 @@ mod tests {
         );
 
         // ① 首段 state==131072(0x20000)，其余段 0
-        assert_eq!(segs[0]["state"], 131072, "首段 state 必须是 0x20000");
+        assert_eq!(segs[0]["state"], 131_072, "首段 state 必须是 0x20000");
         assert!(
             segs[1..].iter().all(|s| s["state"] == 0),
             "非首段 state 必须是 0"
@@ -4601,7 +4719,7 @@ mod tests {
         // 段步数之和 ≈ totalSteps
         let sum_steps: i64 = segs.iter().map(|s| s["avgStep"].as_i64().unwrap()).sum();
         assert!(
-            (sum_steps - p.total_steps as i64).abs() <= segs.len() as i64,
+            (sum_steps - i64::from(p.total_steps)).abs() <= segs.len() as i64,
             "段步数和 {sum_steps} 与 totalSteps {} 差太多",
             p.total_steps
         );
@@ -4686,7 +4804,7 @@ mod tests {
         p.total_steps = sim.total_steps;
         let sub = build(&p, &track, &[], &sim).expect("build");
         let pts = sub.points.clone();
-        let segs = build_segments_from_points(&pts, start, sim.total_steps as i64);
+        let segs = build_segments_from_points(&pts, start, i64::from(sim.total_steps));
 
         let dur_of =
             |s: &Value| (s["endTime"].as_i64().unwrap() - s["startTime"].as_i64().unwrap()) / 1000;
@@ -4966,7 +5084,7 @@ mod tests {
         }
         // 圈步数和必须等于总步数
         let sum: i64 = laps.iter().map(|l| l["step"].as_i64().unwrap()).sum();
-        assert_eq!(sum, p.total_steps as i64, "圈步数和 != totalSteps");
+        assert_eq!(sum, i64::from(p.total_steps), "圈步数和 != totalSteps");
     }
 
     // ---- merged from former `mod mark_match_tests` ----
@@ -5275,12 +5393,12 @@ mod tests {
 
     fn item() -> FixedPointItem<'static> {
         FixedPointItem {
-            lon: 116.396651,
-            lat: 40.020208,
+            lon: 116.396_651,
+            lat: 40.020_208,
             is_fixed: 1,
             point_name: "秋实城餐厅",
-            glon: 116.39012345678901,
-            glat: 40.01876543210987,
+            glon: 116.390_123_456_789_01,
+            glat: 40.018_765_432_109_87,
             position: 189,
             flag: 1_790_913_882_164,
             id: 85,
@@ -5373,6 +5491,11 @@ pub struct SubmitFailure {
 
 /// 提交记录。失败统一归为厂商协议错误；
 /// 需要区分「明确驳回 / 结果未知」的调用方请用 `save_record_detailed`。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn save_record(
     client: &Client,
     body: &Value,
@@ -5383,6 +5506,11 @@ pub fn save_record(
 }
 
 /// 同 [`save_record`]，但把「明确驳回」和「结果未知」分开回报。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn save_record_detailed(
     client: &Client,
     body: &Value,
@@ -5419,7 +5547,7 @@ pub fn save_record_detailed(
         Err(e) => {
             let code = serde_json::from_str::<Value>(&raw)
                 .ok()
-                .and_then(|v| v.get("error").and_then(|x| x.as_i64()));
+                .and_then(|v| v.get("error").and_then(serde_json::Value::as_i64));
             let hint = match code {
                 Some(c) => reject_hint(c),
                 None => "",
@@ -5440,10 +5568,11 @@ pub fn save_record_detailed(
 }
 
 /// 提交后的记录 id。
+#[must_use]
 pub fn extract_record_id(data: &Value) -> Option<i64> {
     data.get("rrid")
         .or_else(|| data.get("id"))
-        .and_then(|x| x.as_i64())
+        .and_then(serde_json::Value::as_i64)
         .or_else(|| {
             data.get("recordId")
                 .and_then(|x| x.as_str())

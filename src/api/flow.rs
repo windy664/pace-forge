@@ -1,3 +1,60 @@
+#![allow(
+    clippy::assigning_clones,
+    reason = "克隆赋值是两段所有权独立的路径，改成 clone_from 会改变借用关系"
+)]
+#![allow(
+    clippy::bool_to_int_with_if,
+    reason = "这里要的是字节值 0/1，from(bool) 的可读性反而差"
+)]
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "浮点取整与窄化发生在坐标、像素和桶下标上，输入已由 1e4 级尺寸与 ±180° 坐标界定"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "i64/usize 互转只发生在时间戳与下标，值域小于 2^31"
+)]
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "先转无符号的都是长度、计数与时间差，负数在此前已过滤"
+)]
+#![allow(
+    clippy::default_trait_access,
+    reason = "显式写出 Default::default() 是为了在类型推断处一眼看出构造目标"
+)]
+#![allow(
+    clippy::doc_markdown,
+    reason = "文档里这些是专有名词和路径，加反引号会把正文切碎"
+)]
+#![allow(
+    clippy::items_after_statements,
+    reason = "局部 use 只服务于紧邻的几行，提到顶部会让可信范围变大"
+)]
+#![allow(
+    clippy::map_unwrap_or,
+    reason = "unwrap_or 与 map_or 的求值时机在这里有语义差别"
+)]
+#![allow(
+    clippy::redundant_closure_for_method_calls,
+    reason = "闭包写法与相邻的 map 链一致，换成方法引用会让类型推断更绕"
+)]
+#![allow(
+    clippy::similar_names,
+    reason = "几何公式里 lat/lng/x/y 是通用记号，改名反而看不清式子"
+)]
+#![allow(
+    clippy::single_match_else,
+    reason = "两个分支语义不同（正常 / 异常），if let 会把异常分支埋掉"
+)]
+#![allow(
+    clippy::too_many_lines,
+    reason = "这些是平铺的数据表、注册表或测试夹具，按行数切开反而看不出全貌"
+)]
+
 //! 完整提交流程编排。
 //!
 //! 顺序不能乱，每一步的产物都是下一步的输入：
@@ -31,6 +88,15 @@ use crate::track::{
     inspect_at, plan, simulate,
 };
 
+/// 操场模式采用的点位经过顺序。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StadiumOrder {
+    /// 按服务端下发的点位数组序。
+    #[default]
+    Service,
+    /// 按点位在场地周围的空间环序。
+    Spatial,
+}
 /// 一次跑步的参数。
 #[derive(Debug, Clone)]
 pub struct RunParams {
@@ -84,6 +150,8 @@ pub struct RunParams {
     /// 选择被静默改写。issue #37 起默认 `false`（走路网/按序串点），操场是
     /// 显式选项：CLI 用 `PACE_PREFER_STADIUM=1`、web 用 mode=stadium 打开。
     pub prefer_stadium: bool,
+    /// 显式按操场的空间环序经过点位；不强制服务端下发的数组序。
+    pub stadium_order: StadiumOrder,
     /// 海拔区间 `(最低, 最高)`，米。`None` 用默认 42±21m。
     pub alt_range: Option<(f64, f64)>,
     /// 自由跑 / 户外跑：不拉围栏、不拉打卡点，轨迹绕锚点自由生成，
@@ -219,21 +287,34 @@ fn try_stadium_track(
     // 长宽比**下限**（issue #37）：环形跑道是「直道 + 两端半圆」，
     // 长轴必然明显长于短轴 —— 标准 400m 外框 177×92.5（1.91），
     // 校内小场 160×75（2.13），100×60 的小场地也是 1.67。
-    // **1.5 以下说明外框「太圆」**：短轴几乎等于
-    // 标准跑道的宽，长轴却短一大截（实测 130.8×93.5 = 1.40：短轴像标准跑道，
-    // 长轴短 26%）—— 这种形状两头没有直道，不是跑道。
+    // 长宽比**下限**（issue #37）：环形跑道是「直道 + 两端半圆」，长轴必然
+    // 明显长于短轴 —— 标准 400m 外框 177×92.5（1.91）、280m 小场 160×75
+    // （2.13）、100×60 的小场地（1.67）都远在 1.5 之上。
     //
-    // 不拦的话它会掉进下面的「小场拟合」分支：按半径 26m 生成（真跑道 36.8），
-    // 于是 3 个打卡点落到圈外 16~20m，只能硬吸附 → 轨迹凹向点位 →
-    // 里程缩水 11.6%（实测 2000m 只跑出 1768m），地图上是一堆尖刺。
+    // 之前只有上限没有下限，于是「太圆」的形状漏了过去：某校实测外框
+    // 130.8×93.5（1.40），短轴几乎等于标准跑道的 92.5、长轴却短 26%
+    // —— 两头没有直道，根本不是跑道。它掉进下面的「小场拟合」分支
+    // （|130.8-160|=29.8<30、|93.5-75|=18.5<20，两个容差各自擦边），
+    // 按半径 26m 生成（真跑道 36.8）⇒ 3 个打卡点落到圈外 16~20m，
+    // 只能硬吸附 ⇒ 轨迹凹向点位 ⇒ 里程缩水 11.6%（2000m 只跑出 1768m），
+    // 地图上是一堆尖刺。
+    //
+    // ⚠️ 下限 1.5 与「标准 400m」那档的容差有个**交叠角落**：容差放到最宽
+    // 是 149×114.5（长宽比 1.30），会被这个下限挡掉。**这是有意的**：
+    // 149×114.5 那个形状本来就不像 400m 跑道（短轴 114.5m 比标准跑道的
+    // 92.5m 还宽），不是漏判。
+    //
+    // ⚠️ **但「太圆」不等于「退回路线规划」**：路线规划那条是「折线 + 每段一条
+    // 鼓出弧」，在图上是一团交叠的乱线（实测上报尺度上 >25° 的急转 41 处、
+    // >60° 24 处、最大 152°）。改走「按点位数组序穿过全部打卡点的闭合样条环」
+    // —— 同样是绕圈，但**穿过点位、且全程光滑**，里程与点位首次经过次序都成立。
+    //
+    // 服务端实测（2026-11-30，rrid 1380439984）：本形状走样条环提交后
+    // status=0 / isCheat=0 / reasonList 五项全 PASS，**无 type=0「运动数据有问题」**。
     if aspect < 1.5 {
         log(&format!(
-            "[track] 打卡点外框 {major:.0}×{minor:.0}m（长宽比 {aspect:.1}）太圆，不像环形跑道"
+            "[track] 打卡点外框 {major:.0}×{minor:.0}m（长宽比 {aspect:.1}）太圆，改走穿过点位的闭合样条环"
         ));
-        // 不退回路线规划：那条路是「折线 + 每段一条鼓出弧」，在图上是一团
-        // 交叠的乱线（实测上报尺度上 >25° 的急转 41 处、>60° 24 处、最大 152°）。
-        // 改走「按点位数组序穿过全部打卡点的闭合样条环」——同样是绕圈，
-        // 但穿过点位、且全程光滑。
         return stadium_loop_track(cps, fence, distance_m, sample_step_m, seed, log);
     }
 
@@ -249,9 +330,10 @@ fn try_stadium_track(
     // 外准差给足（长 ±28、宽 ±22），覆盖实测里打卡点略微内缩的情况。
     let looks_standard_400 = (major - 177.0).abs() < 28.0 && (minor - 92.5).abs() < 22.0;
     // 280m 左右的校内小场也常见（直道 ~55、半径 ~26），外框约 160×75。
-    // 小场拟合的**形状一致性**：真实小场外框 160×75 ⇒ 短轴只占长轴的 0.47。
-    // 只看两个独立容差会「各自擦边」地误命中（实测 130.8×93.5：|130.8-160|=29.2<30、
-    // |93.5-75|=18.5<20，两条都差一点就过 ⇒ 被当成小场）。
+    //
+    // 形状一致性：短轴必须明显短于长轴（真实小场 160×75 ⇒ 0.47）。
+    // 只看两个独立容差会「各自擦边」地误命中 —— 130.8×93.5 就是
+    // 29.2<30 与 18.5<20 两边都差一点 ⇒ 被当成小场。
     let looks_small_oval =
         (major - 160.0).abs() < 30.0 && (minor - 75.0).abs() < 20.0 && minor <= major * 0.55;
 
@@ -356,6 +438,82 @@ fn try_stadium_track(
     Some(pts)
 }
 
+/// 显式模式：按点位在操场周围的空间环序绕行，而不是按下发数组序连线。
+/// 保留原始点位和编号；只改变轨迹经过这些坐标的先后。
+fn stadium_spatial_track(
+    cps: &[Checkpoint],
+    fence: &[(f64, f64)],
+    distance_m: f64,
+    sample_step_m: f64,
+    seed: u64,
+    log: &mut Log,
+) -> Option<Vec<(f64, f64)>> {
+    if cps.len() < 3 {
+        log("[track] 空间顺序模式需要至少 3 个在线打卡点");
+        return None;
+    }
+    let center_lat = cps.iter().map(|c| c.lat).sum::<f64>() / cps.len() as f64;
+    let center_lng = cps.iter().map(|c| c.lng).sum::<f64>() / cps.len() as f64;
+    let lat_scale = crate::track::geo::m_per_deg_lat(center_lat);
+    let lng_scale = crate::track::geo::m_per_deg_lng(center_lat);
+    let angle = |i: usize| {
+        ((cps[i].lat - center_lat) * lat_scale).atan2((cps[i].lng - center_lng) * lng_scale)
+    };
+    let mut order: Vec<usize> = (0..cps.len()).collect();
+    order.sort_by(|&a, &b| angle(a).total_cmp(&angle(b)));
+    if let Some(first) = order.iter().position(|&i| i == 0) {
+        order.rotate_left(first);
+    }
+    for direction in 0..2 {
+        // 每轮各自一份，避免「靠只跑最后一轮」的隐式约定：将来加方向或提前
+        // continue 时，第二轮的 mirror 不会把第一轮的顺序带着翻回去。
+        let order = {
+            let mut o = order.clone();
+            if direction == 1 {
+                o[1..].reverse();
+            }
+            o
+        };
+        let points: Vec<_> = order.iter().map(|&i| (cps[i].lat, cps[i].lng)).collect();
+        let track =
+            crate::track::spline::lap_track_through(&points, distance_m, sample_step_m, seed);
+        if track.len() < 3 {
+            continue;
+        }
+        if !fence.is_empty()
+            && track
+                .iter()
+                .any(|p| !crate::track::fence_route::contains(fence, p.0, p.1))
+        {
+            continue;
+        }
+        if points.iter().any(|&checkpoint| {
+            track
+                .iter()
+                .map(|&p| crate::track::geo::distance(p, checkpoint))
+                .fold(f64::INFINITY, f64::min)
+                > 8.0
+        }) {
+            continue;
+        }
+        let sequence = order
+            .iter()
+            .map(|&i| format!("#{}", i + 1))
+            .collect::<Vec<_>>()
+            .join("→");
+        log(&format!(
+            "[track] 操场空间环序：{sequence}；原始编号顺序保持不变"
+        ));
+        log(&format!(
+            "[track] 按空间环序绕圈：{} 点，{:.0}m",
+            track.len(),
+            crate::track::geo::path_length(&track)
+        ));
+        return Some(track);
+    }
+    log("[track] 空间环序无法同时贴合打卡点并留在围栏内");
+    None
+}
 /// 操场模式（续）：**按服务端点位数组序**穿过全部打卡点的闭合样条环。
 ///
 /// 椭圆绕圈只能按「点位在环上的环序」经过打卡点，而服务端判「按顺序通过
@@ -442,17 +600,16 @@ fn stadium_point_order_ok(
 ) -> bool {
     let mut seen: Vec<(usize, usize)> = Vec::new();
     for (i, c) in cps.iter().enumerate() {
-        match pts
+        if let Some(idx) = pts
             .iter()
             .position(|q| crate::track::geo::distance(*q, (c.lat, c.lng)) < radius_m)
         {
-            Some(idx) => seen.push((i, idx)),
-            None => {
-                log(&format!(
-                    "[track] 操场轨迹没有 {radius_m:.0}m 内经过打卡点 #{i}，改用路线规划"
-                ));
-                return false;
-            }
+            seen.push((i, idx));
+        } else {
+            log(&format!(
+                "[track] 操场轨迹没有 {radius_m:.0}m 内经过打卡点 #{i}，改用路线规划"
+            ));
+            return false;
         }
     }
     seen.sort_by_key(|x| x.1);
@@ -504,7 +661,7 @@ fn stadium_cp_fits(pts: &[(f64, f64)], cps: &[Checkpoint], log: &mut Log) -> boo
             d = d.min(crate::track::geo::distance(*q, (c.lat, c.lng)));
         }
         max_d = max_d.max(d);
-        if d > 45.0 && bad.map(|(_, b)| d > b).unwrap_or(true) {
+        if d > 45.0 && bad.is_none_or(|(_, b)| d > b) {
             bad = Some((c.name.as_str(), d));
         }
     }
@@ -699,6 +856,11 @@ impl RunParams {
     /// 之前三个入口各写一套：Web 拦到 300 分钟，CLI 什么都不拦，
     /// `MAX_RUN_TIME`（7200 秒 = 120 分钟）这个常量定义了却从没被引用。
     /// 结果 `run 2 200` 能一路走到提交，必然被服务端驳回，还累计风控次数。
+    ///
+    /// # Errors
+    ///
+    /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+    /// 与本机 IO，调用方按类别决定提示与是否重试。
     pub fn validate(&self) -> Result<(), Error> {
         if !self.distance_m.is_finite() || self.distance_m <= 0.0 {
             return Err(ErrorKind::client(format!(
@@ -822,6 +984,7 @@ impl Default for RunParams {
             end: None,
             alt_range: None,
             prefer_stadium: false,
+            stadium_order: StadiumOrder::Service,
             free_run: false,
         }
     }
@@ -904,6 +1067,25 @@ fn rerun_start_ms(local_t: i64, skew: Option<i64>) -> i64 {
 /// ① 拉取策略串（记分跑在时段外会 11016，允许按配置兜底）。
 ///
 /// 提出来是为了让 [`dry_run`] 只剩「哪一步、什么顺序」，降级规则留在这里。
+/// 沿边界绕圈前先说清「这个围栏最多能跑多少」（#21）。
+///
+/// 圈数上限是 3 圈，目标超过 `3 × 内缩周长` 就一定生成不到。以前只在结果里
+/// 打「偏差 -29.9%」，用户分不清是围栏就这么大还是生成器坏了；这行日志在
+/// 提交之前给出可调的目标值。只提示，不拒绝、不自动改目标。
+fn log_fence_capacity(fence: &[(f64, f64)], want_m: f64, inset_m: f64, log: &mut Log) {
+    let (one_lap, cap) = crate::track::fence_route::along_fence_capacity(fence, inset_m);
+    if one_lap > 0.0 && want_m > cap {
+        log(&format!(
+            "[track] 围栏内缩后周长 {:.2}km，最多 {} 圈 ≈ {:.2}km；目标 {:.2}km 超出，沿边界只能生成约 {:.2}km",
+            one_lap / 1000.0,
+            crate::track::fence_route::MAX_FENCE_LAPS,
+            cap / 1000.0,
+            want_m / 1000.0,
+            cap / 1000.0
+        ));
+    }
+}
+
 fn stage_policy(client: &Client, p: &RunParams, log: &mut Log) -> Result<PolicyInfo, Error> {
     log(&format!("[policy] 拉取策略 runMode={}…", p.run_mode));
     // 记分跑在时段外会直接 11016，连策略串都拿不到。但提交报文只要
@@ -921,14 +1103,15 @@ fn stage_policy(client: &Client, p: &RunParams, log: &mut Log) -> Result<PolicyI
                 v.valid_time,
                 // 冻结期是服务端唯一的硬性阻断（App 里开始按钮会变倒计时），
                 // 之前只打在 run_full 的闸里，dry 阶段看不到 ⇒ 排查「能不能跑」时瞎着。
-                if v.freeze_run_time > 0 {
-                    format!(
-                        "{}（剩余 {} 秒）",
-                        v.freeze_run_time,
-                        (v.freeze_run_time - crate::crypto::envelope::now_ms()) / 1000
-                    )
-                } else {
-                    "无".to_owned()
+                // 三态：没下发要报「未知」，不能报「无」——#73 就是被这句骗的。
+                match v.freeze_run_time {
+                    None => "未下发（未知）".to_owned(),
+                    Some(0) => "无".to_owned(),
+                    Some(t) if t > crate::crypto::envelope::now_ms() => format!(
+                        "{t}（剩余 {} 秒）",
+                        (t - crate::crypto::envelope::now_ms()) / 1000
+                    ),
+                    Some(t) => format!("{t}（已结束）"),
                 }
             ));
             v
@@ -985,7 +1168,18 @@ fn stage_fence(client: &Client, p: &RunParams, log: &mut Log) -> Result<Option<F
             }
         }
         Ok(_) => {
-            log("· [fence] 服务端未配置围栏，按自由跑继续");
+            // 学校真没配围栏（null / 空数组 / [null]，见 fence::geo_fences_unconfigured）。
+            // 计分跑没有官方边界可用，轨迹退回「按打卡点 + 校区中心」的几何规划
+            // ——service 端判定项里本来就没有「围栏」这一条（#34 的结论），
+            // 所以这不是失败，是一次要说清楚的降级（#76 南华、#77 另一校）。
+            if p.run_mode == 1 {
+                log(
+                    "⚠ [fence] 该校未配置电子围栏（服务端返回空）：计分跑没有官方边界，\
+按打卡点和校区中心生成轨迹。提交若被拒，把这条日志和 reasonList 贴回 issue #76",
+                );
+            } else {
+                log("· [fence] 服务端未配置围栏，按自由跑继续");
+            }
             None
         }
         Err(e) => {
@@ -1033,24 +1227,21 @@ fn stage_points(
         // 点位接口返回 200 但空数组：有的学校把必经点只放在围栏里，
         // 这时点位接口本来就是空的，不是「这个校区没有打卡点」。
         Ok(c) if c.points.is_empty() => {
-            match pick.as_ref().filter(|k| !k.selected.pass_points.is_empty()) {
-                Some(k) => {
-                    let (items, bd, gcj) = fence::pass_point_items(&k.selected.pass_points);
-                    log(&format!(
-                        "√ [points] 点位接口为空，改用围栏「{}」下发的 {} 个必经点",
-                        k.selected.name,
-                        items.len()
-                    ));
-                    PointsContext {
-                        points: items,
-                        coords: bd,
-                        gcj_coords: gcj,
-                    }
+            if let Some(k) = pick.as_ref().filter(|k| !k.selected.pass_points.is_empty()) {
+                let (items, bd, gcj) = fence::pass_point_items(&k.selected.pass_points);
+                log(&format!(
+                    "√ [points] 点位接口为空，改用围栏「{}」下发的 {} 个必经点",
+                    k.selected.name,
+                    items.len()
+                ));
+                PointsContext {
+                    points: items,
+                    coords: bd,
+                    gcj_coords: gcj,
                 }
-                None => {
-                    log("· [points] 点位接口为空，且所选围栏未下发必经点");
-                    c
-                }
+            } else {
+                log("· [points] 点位接口为空，且所选围栏未下发必经点");
+                c
             }
         }
         Ok(c) => {
@@ -1070,7 +1261,10 @@ fn stage_points(
                 // 每个点位的 isFixed / 名字都要看：服务端的 type 3
                 // 「至少通过2个普通点位」要求有 isFixed=0 的点可供通过
                 for (i, raw) in c.points.iter().enumerate() {
-                    let fixed = raw.get("isFixed").and_then(|v| v.as_i64()).unwrap_or(-1);
+                    let fixed = raw
+                        .get("isFixed")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(-1);
                     let name = raw.get("pointName").and_then(|v| v.as_str()).unwrap_or("");
                     log(&format!("[points]  #{i} isFixed={fixed} {name}"));
                 }
@@ -1108,8 +1302,8 @@ fn plan_stage(
             lng,
             // 顺带把 GCJ-02 带上：前端高德地图按这套坐标摆点位，
             // 长度可能和 coords 不一致，取不到就退回 BD-09
-            glat: pt.gcj_coords.get(i).map(|v| v.0).unwrap_or(lat),
-            glon: pt.gcj_coords.get(i).map(|v| v.1).unwrap_or(lng),
+            glat: pt.gcj_coords.get(i).map_or(lat, |v| v.0),
+            glon: pt.gcj_coords.get(i).map_or(lng, |v| v.1),
             name: format!("P{}", i + 1),
         })
         .collect();
@@ -1143,10 +1337,18 @@ fn plan_stage(
     // 会把它认成跑道，然后在不是操场的地方画椭圆。
     let mut stadium_fallback = false;
     let want_stadium = should_try_stadium(p.run_mode, p.prefer_stadium);
+    let spatial_order = p.stadium_order == StadiumOrder::Spatial;
+    if spatial_order && !want_stadium {
+        return Err(ErrorKind::fence(
+            "空间顺序模式仅支持校园跑的操场路线".into(),
+        ));
+    }
     // 指定了终点就别绕操场：操场是「按圈长铺满里程」的固定闭环，跑完自然回到
     // 起点，没有收在某个点的说法。硬要收尾只能从环上拉一条直线过去，那是跳变。
     // 所以这里的优先级是：**终点 > 操场**，并把原因写进日志。
-    let oval: Option<Vec<(f64, f64)>> = if want_stadium && p.end.is_some() {
+    let oval: Option<Vec<(f64, f64)>> = if spatial_order && p.end.is_some() {
+        return Err(ErrorKind::fence("空间顺序绕圈不能指定终点".into()));
+    } else if want_stadium && p.end.is_some() {
         if let Some((elat, elng)) = p.end {
             log(&format!(
                 "[track] 指定了终点（{elat:.6},{elng:.6}），跳过操场绕圈——操场是按圈长铺满的固定闭环，收不到终点"
@@ -1157,7 +1359,16 @@ fn plan_stage(
         let seed0 = if p.seed != 0 { p.seed } else { start_ms as u64 };
         // 顺序闸已经下沉到 try_stadium_track 的两个分支里（椭圆用 20m、
         // 样条环用 10m，半径不同），这里不再用统一半径复查一遍。
-        let got = try_stadium_track(&cps, &fence_ring, p.distance_m, p.sample_step_m, seed0, log);
+        let got = if spatial_order {
+            stadium_spatial_track(&cps, &fence_ring, p.distance_m, p.sample_step_m, seed0, log)
+        } else {
+            try_stadium_track(&cps, &fence_ring, p.distance_m, p.sample_step_m, seed0, log)
+        };
+        if spatial_order && got.is_none() {
+            return Err(ErrorKind::fence(
+                "操场空间顺序路线生成失败；请查看流程日志".into(),
+            ));
+        }
         stadium_fallback = got.is_none();
         got
     } else {
@@ -1248,8 +1459,7 @@ fn plan_stage(
         let times = crate::track::planner::assign_times(n, start_ms, p.duration_sec);
         let actual = crate::track::geo::path_length(&pts);
         log(&format!(
-            "[track] 手绘轨迹缩放后 {:.0}m（原 {drawn:.0}m），{n} 点",
-            actual
+            "[track] 手绘轨迹缩放后 {actual:.0}m（原 {drawn:.0}m），{n} 点"
         ));
         crate::track::PlanResult {
             points: pts
@@ -1265,7 +1475,11 @@ fn plan_stage(
             actual_length_m: actual,
         }
     } else if let Some(pts) = oval {
-        track_mode = "stadium";
+        track_mode = if spatial_order {
+            "stadium_spatial"
+        } else {
+            "stadium"
+        };
         // 操场绕圈：打卡点在跑道上，椭圆天然穿过它们；时间戳先按均匀分配，
         // 后面 retime 会按速度模型重排，这里只需要一个合法初值。
         let n = pts.len();
@@ -1326,22 +1540,7 @@ fn plan_stage(
         // 纯几何模式（`prefer_roads=false`）：网络连不上 OSM / 瓦片时，
         // 这一步要白等三次超时才拿不到任何东西。用户明确不要路网，就只读
         // 本地标注禁区，形状与「Overpass 失败后」完全一致。
-        let blockers: Vec<Vec<(f64, f64)>> = if !p.prefer_roads {
-            log("[block] 纯几何模式：跳过 OSM 建筑/水体查询");
-            let local = crate::track::roadnet::load_local_blockers();
-            let v: Vec<Vec<(f64, f64)>> = local
-                .iter()
-                .map(|poly| {
-                    poly.iter()
-                        .map(|&(la, ln)| crate::api::coord::gcj02_to_bd09(la, ln))
-                        .collect()
-                })
-                .collect();
-            if !v.is_empty() {
-                log(&format!("[block] 本地标注禁区 {} 块", v.len()));
-            }
-            v
-        } else {
+        let blockers: Vec<Vec<(f64, f64)>> = if p.prefer_roads {
             let bbox = crate::track::roadnet::bbox_of(&fence_ring, 60.0);
             log("[block] 查 OSM 建筑/水体轮廓…");
             let mut v: Vec<Vec<(f64, f64)>> = Vec::new();
@@ -1383,6 +1582,21 @@ fn plan_stage(
                         .iter()
                         .map(|p| to_bd(p, crate::api::coord::gcj02_to_bd09)),
                 );
+            }
+            v
+        } else {
+            log("[block] 纯几何模式：跳过 OSM 建筑/水体查询");
+            let local = crate::track::roadnet::load_local_blockers();
+            let v: Vec<Vec<(f64, f64)>> = local
+                .iter()
+                .map(|poly| {
+                    poly.iter()
+                        .map(|&(la, ln)| crate::api::coord::gcj02_to_bd09(la, ln))
+                        .collect()
+                })
+                .collect();
+            if !v.is_empty() {
+                log(&format!("[block] 本地标注禁区 {} 块", v.len()));
             }
             v
         };
@@ -1433,6 +1647,7 @@ fn plan_stage(
                 }
                 Err(e) => {
                     log(&format!("[track] 按序串点失败（{e}），退回沿边界绕圈"));
+                    log_fence_capacity(&fence_ring, p.distance_m, 25.0, log);
                     crate::track::fence_route::route_along_fence(
                         &fence_ring,
                         p.distance_m,
@@ -1443,6 +1658,7 @@ fn plan_stage(
             }
         } else {
             log("[track] 没有打卡点，沿围栏内缩 25m 跑");
+            log_fence_capacity(&fence_ring, p.distance_m, 25.0, log);
             crate::track::fence_route::route_along_fence(&fence_ring, p.distance_m, 25.0, &must)?
         };
         // 沿边界是贴着围墙的稀疏折线，拐角磨圆 + 轻微摆动，别像尺子画的。
@@ -1527,7 +1743,7 @@ fn plan_stage(
             );
         for (i, d) in pin_dists.iter().enumerate() {
             if *d > 30.0 {
-                let name = cps.get(i).map(|c| c.name.as_str()).unwrap_or("");
+                let name = cps.get(i).map_or("", |c| c.name.as_str());
                 log(&format!(
                     "! [points] 点位 #{} {} 按次序钉不进路线，只能钉在 {d:.0}m 外（会拉一段直线）",
                     i + 1,
@@ -1880,8 +2096,34 @@ fn sample_stage(
                 tp.lon = *ln;
             }
             log(&format!(
-                "√ [block] {} 个上报点擦到禁区边界，已推出 2m",
-                moved
+                "√ [block] {moved} 个上报点擦到禁区边界，已推出 2m"
+            ));
+        }
+    }
+
+    // 几何质量足够时，在打卡点之间沿最终折线重新分配主体采样位置。
+    // 时间戳、打卡点和走过的折线都保持；几何路线本身已严重缩水时不靠
+    // 采样补救，避免把路线规划的错误伪装成配速问题。
+    let before_smooth = len_of(&track_points);
+    if (before_smooth - p.distance_m).abs() / p.distance_m.max(1.0) <= 0.10 {
+        let fixed: Vec<usize> = snap
+            .items
+            .iter()
+            .filter(|s| s.after_m <= 0.5)
+            .map(|s| s.index)
+            .collect();
+        let moved = crate::track::redistribute_body_samples(
+            &mut track_points,
+            start_ms,
+            p.duration_sec,
+            &fixed,
+            p.distance_m,
+            v_floor,
+            v_ceil,
+        );
+        if moved > 0 {
+            log(&format!(
+                "√ [pace] 沿原轨迹重分配主体采样位置 {moved} 点，保留打卡点与时间戳"
             ));
         }
     }
@@ -2025,7 +2267,7 @@ fn audit_points(
     // 这种记录发出去等于白跑一次（App 里那个点是橙的），所以拦在本地。
     let not_passed: Vec<String> = fp_items
         .iter()
-        .filter(|p| p.get("isPass").and_then(|v| v.as_bool()) == Some(false))
+        .filter(|p| p.get("isPass").and_then(serde_json::Value::as_bool) == Some(false))
         .map(|p| {
             p.get("pointName")
                 .and_then(|v| v.as_str())
@@ -2049,7 +2291,7 @@ fn audit_points(
     let marked = sub
         .points
         .iter()
-        .filter(|p| p.get("type").and_then(|v| v.as_i64()) == Some(2))
+        .filter(|p| p.get("type").and_then(serde_json::Value::as_i64) == Some(2))
         .count();
     if !fixed.is_empty() && marked < fixed.len() {
         // **只警告，不拦**。
@@ -2091,12 +2333,20 @@ fn log_point_distances(
     for (i, raw) in pt.points.iter().enumerate() {
         let name = raw.get("pointName").and_then(|v| v.as_str()).unwrap_or("");
         let bd = (
-            raw.get("lat").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            raw.get("lon").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            raw.get("lat")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0),
+            raw.get("lon")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0),
         );
         let gcj = (
-            raw.get("glat").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            raw.get("glon").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            raw.get("glat")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0),
+            raw.get("glon")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0),
         );
         let d_bd = view
             .points
@@ -2117,8 +2367,7 @@ fn log_point_distances(
             .points
             .iter()
             .position(|p| crate::track::geo::distance((p.lat, p.lon), bd) < 10.0)
-            .map(|x| x as i64)
-            .unwrap_or(-1);
+            .map_or(-1, |x| x as i64);
         log(&format!(
             "[point-dist] #{i} {name}: BD-09 {d_bd:.1}m / GCJ-02 {d_gcj:.1}m / 首次经过 idx={first_bd}"
         ));
@@ -2132,7 +2381,7 @@ fn log_point_distances(
 }
 
 /// 点位顺序自检：轨迹实际穿过点位的次序必须与点位数组同序。
-fn warn_point_order(order_seen: &[(usize, i64, String)], log: &mut Log) {
+fn warn_point_order(order_seen: &[(usize, i64, String)], spatial_order: bool, log: &mut Log) {
     // 点位顺序自检。
     //
     // 服务端的「按顺序通过所有点位」不是看 `fixed_point_json` 里的
@@ -2145,13 +2394,16 @@ fn warn_point_order(order_seen: &[(usize, i64, String)], log: &mut Log) {
     // 五个点位距离全是 0.1m、detect 满分区 100%，看起来毫无问题。
     //
     // **证据等级**（别把这条当成铁律）：
-    // - 实测（我们自己的账号）：服务端的规则集里「按顺序通过所有点位」
-    //   （type=9）与「经过必经点位 / 至少通过2个普通点位」（type=2/3）
-    //   **互斥**——**有必经点**的场次判 type=2/3（不判顺序），**全按普通点
-    //   发**的场次才判 type=9（判顺序）。⇒ 「顺序」只在后者成立。
-    // - 上游 `TYPE9-NOTES.md` 记着「逐段避让后续点位、连续 5 次规划全绿
+    // - 实测（我们自己的账号，8 条历史记录的 `reasonList`）：服务端的规则集里
+    //   「按顺序通过所有点位」（type=9）与「经过必经点位 / 至少通过2个普通点位」
+    //   （type=2/3）**互斥**——**有必经点**的场次判 type=2/3（**不判顺序**），
+    //   **全按普通点发**的场次才判 type=9（**判顺序**）。⇒ 「顺序」只在后者成立。
+    // - 我们学校**唯一**观测到 type=9 的 3 条**全部 `complete=true`** ⇒
+    //   「乱序 ⇒ 服务端判失败」在我们学校**从没坐实**（我们那 3 条被判「可疑」的
+    //   记录，唯一失败项是 `type=0 运动数据有问题`）。
+    // - `docs/notes/TYPE9-NOTES.md` 记着「逐段避让后续点位、连续 5 次规划全绿
     //   ⇒ type=9 仍 false」⇒ **自检全绿 ≠ 服务端会判过**（必要非充分）。
-    // - 上游 `FIXED-POINT-PARITY.md:183` 也写着「目前没有证据说它比对的是
+    // - `docs/fix/FIXED-POINT-PARITY.md` 也写着「目前没有证据说它比对的是
     //   报文里的顺序」。
     // ⇒ 这条自检是**我们自己的**一致性检查（命中归属 + 上报一致），
     //   **不是**对服务端判定的预测。
@@ -2164,11 +2416,11 @@ fn warn_point_order(order_seen: &[(usize, i64, String)], log: &mut Log) {
             // w[0] 是索引更小的那个，所以是它抢在了 w[1] 前面
             .map(|w| format!("#{} {} 先于 #{} {} 被经过", w[0].0, w[0].2, w[1].0, w[1].2))
             .collect();
-        // **同一下标**：两个点位被**同一个采样点**命中（它们相距 < 命中半径）。
-        // 服务端给每个点位算一个「经过位置」，两个点位算出同一个位置 ⇒
-        // 经过位置序列不严格递增 ⇒ type=9 同样会挂。
-        // 而顺序检查按数组序排完看不见它（相同下标按数组序稳定排列 ⇒
-        // 不算逆序）⇒ 只报「顺序正确」等于自检给自己开绿灯 ⇒ 单报一条。
+        // **同一下标**：两个点位被**同一个采样点**命中（相距 < 命中半径，
+        // 与报文层 `FIXED_POINT_HIT_M` 同一口径）⇒ 两个点位的「首次经过位置」
+        // 是同一个 ⇒ **命中归属不清**：上报的 `isPass`/`position` 会把这一份
+        // 命中分给两个点位。而顺序检查按数组序稳定排序 ⇒ 相同下标**不算逆序**
+        // ⇒ 只会报「顺序正确」。这条必须单报，否则等于自检给自己开绿灯。
         let mut dup: Vec<String> = Vec::new();
         for w in sorted.windows(2) {
             if w[0].1 == w[1].1 {
@@ -2178,7 +2430,16 @@ fn warn_point_order(order_seen: &[(usize, i64, String)], log: &mut Log) {
                 ));
             }
         }
-        if bad.is_empty() {
+        if spatial_order {
+            let sequence = sorted
+                .iter()
+                .map(|x| format!("#{}@{}", x.0, x.1))
+                .collect::<Vec<_>>()
+                .join(" → ");
+            log(&format!(
+                "[point-order] 已按操场空间顺序经过：{sequence}；与点位编号顺序不同是本次显式选择"
+            ));
+        } else if bad.is_empty() {
             let seq: Vec<String> = sorted.iter().map(|x| format!("#{}@{}", x.0, x.1)).collect();
             log(&format!("[point-order] 顺序正确：{}", seq.join(" → ")));
         } else {
@@ -2211,6 +2472,11 @@ fn warn_point_order(order_seen: &[(usize, i64, String)], log: &mut Log) {
 /// 只做到自检为止（不发任何写请求）。
 ///
 /// 用来在提交前确认数据没问题——大部分坑在这一步就能发现。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn dry_run(client: &Client, p: &RunParams, log: &mut Log) -> Result<RunOutcome, Error> {
     p.validate()?;
     // 校时：之后所有时间戳都必须落在服务器时间轴上。
@@ -2238,7 +2504,7 @@ pub fn dry_run(client: &Client, p: &RunParams, log: &mut Log) -> Result<RunOutco
         // 时，补跑记录会原样落到服务器未来轴，同样被「开始 + 时长 ≤ 现在」
         // 驳回。`skew = 服务器 - 本机`，所以是加。
         Some(t) => {
-            use rand::Rng;
+            use rand::RngExt;
             let mut r = rand::rng();
             rerun_start_ms(t, skew) + r.random_range(0..4_000i64)
         }
@@ -2250,7 +2516,7 @@ pub fn dry_run(client: &Client, p: &RunParams, log: &mut Log) -> Result<RunOutco
         // 服务器现在之前的 5~9 秒（留余量吸收往返延迟与毫秒抖动），
         // 起跑时刻随之倒推一整个时长。
         None => {
-            use rand::Rng;
+            use rand::RngExt;
             let mut r = rand::rng();
             // 5~9 秒余量：吸收提交往返延迟与服务端毫秒级抖动
             start_for_immediate_run(
@@ -2260,6 +2526,15 @@ pub fn dry_run(client: &Client, p: &RunParams, log: &mut Log) -> Result<RunOutco
             )
         }
     };
+
+    // 补跑时间窗口：服务端按**滚动 72 小时**判（#97 实测：距起跑 66.6 小时、
+    // 已跨 3 个自然日仍然通过；78.7 小时被拒 11518），所以按毫秒下界校验。
+    //
+    // CLI 的 `at`/`ago`/`rand` 在 `start_time` 里已经查过一遍，但网页
+    // `/api/run` 是**直接传 `startAtMs`** 进来的，绕过了那条检查；而且显式
+    // 时刻这里还要叠加 `skew` 搬到服务器时间轴。放在这一个点上，两条入口
+    // 一次覆盖，用的是服务器时钟而不是本机时钟。
+    crate::api::start_time::check_window(start_ms, server_now)?;
 
     // ⓿ 学期进度：记分跑要先知道还差多少
     if p.run_mode == 1 {
@@ -2395,8 +2670,12 @@ pub fn dry_run(client: &Client, p: &RunParams, log: &mut Log) -> Result<RunOutco
         .iter()
         .map(|raw| {
             let bd = (
-                raw.get("lat").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                raw.get("lon").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                raw.get("lat")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
+                raw.get("lon")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
             );
             super::submit::FixedPoint {
                 lat: bd.0,
@@ -2408,12 +2687,21 @@ pub fn dry_run(client: &Client, p: &RunParams, log: &mut Log) -> Result<RunOutco
                     .to_string(),
                 // 缺 GCJ 坐标（点位接口只给 BD-09）时留 0，由
                 // fixed_point_items 反算——真机两套坐标都是真值。
-                glat: raw.get("glat").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                glon: raw.get("glon").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                glat: raw
+                    .get("glat")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
+                glon: raw
+                    .get("glon")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
                 // 服务端说哪个是固定打卡点就是哪个，别按排序猜。
                 // 缺失时按 0（普通点）处理：`isFixed=1` 会让 App 换一种样式渲染，
                 // 猜成固定点比漏一个固定点更容易看出异常。
-                is_fixed: raw.get("isFixed").and_then(|v| v.as_i64()).unwrap_or(0),
+                is_fixed: raw
+                    .get("isFixed")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
             }
         })
         .collect();
@@ -2458,7 +2746,7 @@ pub fn dry_run(client: &Client, p: &RunParams, log: &mut Log) -> Result<RunOutco
 
     let order_seen = log_point_distances(&pt, &view, log);
 
-    warn_point_order(&order_seen, log);
+    warn_point_order(&order_seen, p.stadium_order == StadiumOrder::Spatial, log);
 
     log(&format!(
         "[耗时] 采样+自检 {:.1}s · 全程 {:.1}s",
@@ -2504,6 +2792,7 @@ pub fn dry_run(client: &Client, p: &RunParams, log: &mut Log) -> Result<RunOutco
 /// 过程里原本没有任何地方会把这件事说出来。
 ///
 /// 只提示，不改参数：距离和时长是用户选的，主体配速是它们的数学结果。
+#[must_use]
 pub fn body_pace_note(
     distance_m: f64,
     duration_sec: i64,
@@ -2567,8 +2856,7 @@ fn local_day_key() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs() as i64);
     day_key_of(secs * 1000)
 }
 
@@ -2618,8 +2906,7 @@ fn local_hms() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs() as i64);
     // 本机时区偏移：东八区用固定 +8（项目其余地方同样按 +8 处理日期）
     let local = (secs + 8 * 3600) % 86400;
     format!(
@@ -2632,6 +2919,11 @@ fn local_hms() -> String {
 
 /// 完整跑一遍：取规则、选围栏、取打卡点、规划并合成轨迹，
 /// 提交前调用 `confirm`，它回 `false` 就中止（已上传的 OBS 对象保留）。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn run_full(
     client: &Client,
     p: &RunParams,
@@ -2646,7 +2938,8 @@ pub fn run_full(
     // 这两件事一旦发生，继续提交只会往名单里再加一条：
     // - cheatlist 的 `self` 非 null = 已被标记（很多判定是事后跑批做的，
     //   「提交成功」不代表干净）
-    // - `freezeRunTime > 0` = 跑步冻结期，App 里连开始按钮都是倒计时的
+    // - `freezeRunTime` 晚于现在 = 跑步冻结期，App 里连开始按钮都是倒计时的
+    //   （字段没下发只是「未知」，不构成拦截理由，见 policy::PolicyInfo）
     //
     // 都只做「明确异常才拦」：查询失败按未知放行并打日志，不能因为一个
     // 只读接口挂了就让人跑不了步。
@@ -2659,16 +2952,15 @@ pub fn run_full(
             let today = local_day_key();
             let mut done = 0.0f64;
             // `list_records` 回的是**对象** `{"records": [...]}`（见
-            // `api::records::list_records` 与 `api::semester::derived_count`），
+            // `api::records::list_records`——它走 `normalize_list`，返回对象），
             // 原来这里只判 `v.as_array()` ⇒ 分支永远不进 ⇒ 「今日已跑」恒为 0
-            // ⇒ 日上限从来没真正拦过（实测当天已跑 2262m，日志仍报 0m）。
-            //
-            // 口径与上游统一到 `records::records_of`（上游 PR #69），
-            // `semester::derived_count` 也走同一个 helper。
+            // ⇒ 日上限**从来没有真正拦过任何一次提交**（实测当天已跑 2262m，
+            // 日志仍报「今日已跑 0m」）。`semester::derived_count` 里已经是
+            // 「数组或 `records` 字段」两解，这里统一走 `records::records_of`。
             for r in super::records::records_of(&v) {
                 let st = r
                     .get("startTime")
-                    .and_then(|x| x.as_i64())
+                    .and_then(serde_json::Value::as_i64)
                     .or_else(|| {
                         r.get("startTime")
                             .and_then(|x| x.as_str())
@@ -2684,7 +2976,10 @@ pub fn run_full(
                     st
                 };
                 if day_key_of(st_ms) == today {
-                    done += r.get("totalDis").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    done += r
+                        .get("totalDis")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.0);
                 }
             }
             let after = done + p.distance_m;
@@ -2745,22 +3040,23 @@ pub fn run_full(
 
     // 跑步冻结：`freezeRunTime > 现在` 就别提交，冻结期提交等于自己往名单里加条。
     {
-        let freeze = out.policy.freeze_run_time;
         let now = crate::crypto::envelope::now_ms();
-        if freeze > now {
-            let left = (freeze - now) / 1000;
-            return Err(ErrorKind::client(format!(
-                "账号处于跑步冻结期，还剩 {left} 秒（至 {}）：冻结期提交会被再记一次违规。\n    等解冻后再跑，或用 App 里的申诉通道。",
-                freeze / 1000
-            )));
-        }
-        if freeze > 0 {
-            log(&format!(
+        match out.policy.freeze_run_time {
+            Some(freeze) if freeze > now => {
+                let left = (freeze - now) / 1000;
+                return Err(ErrorKind::client(format!(
+                    "账号处于跑步冻结期，还剩 {left} 秒（至 {}）：冻结期提交会被再记一次违规。\n    等解冻后再跑，或用 App 里的申诉通道。",
+                    freeze / 1000
+                )));
+            }
+            Some(freeze) if freeze > 0 => log(&format!(
                 "√ [freeze] 无冻结（上次冻结已于 {} 结束）",
                 freeze / 1000
-            ));
-        } else {
-            log("√ [freeze] 无冻结");
+            )),
+            Some(_) => log("√ [freeze] 无冻结"),
+            None => log(
+                "! [freeze] 服务端未下发 freezeRunTime（未知，不等于没冻结）：\n    去 App 跑步页看开始按钮有没有倒计时；有就等解冻，别硬提",
+            ),
         }
     }
 
@@ -2779,7 +3075,7 @@ pub fn run_full(
                         ));
                     } else {
                         return Err(ErrorKind::client(format!(
-                            "服务端已把当前账号标记为违规（{}）：先处理，别继续提交。详见 [cheat] 那几行",
+                            "服务端已把当前账号标记为违规（{}）：先处理，别继续提交。\n    核对：App「我的 → 跑步记录」里看哪几条被标；名单和「冻结」是两回事，没冻结也会被这条拦住。\n    确认名单里是旧轨迹、且现在的轨迹形状已经改好，才显式打开 run.ignore_cheat_flag（PACE_IGNORE_CHEAT_FLAG=1）再试一条。详见 [cheat] 那几行",
                             rep.summary()
                         )));
                     }
@@ -2822,12 +3118,20 @@ pub fn run_full(
         for (i, raw) in out.points.points.iter().enumerate() {
             let name = raw.get("pointName").and_then(|v| v.as_str()).unwrap_or("");
             let bd = (
-                raw.get("lat").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                raw.get("lon").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                raw.get("lat")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
+                raw.get("lon")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
             );
             let gcj = (
-                raw.get("glat").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                raw.get("glon").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                raw.get("glat")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
+                raw.get("glon")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
             );
             let d_bd = xy
                 .iter()
@@ -2890,8 +3194,7 @@ pub fn run_full(
     }
     guard.begin(&uuid, start_ms, stop_ms)?;
     log(&format!(
-        "[guard] 台账已记 pending（{} ~ {}），提交中…",
-        start_ms, stop_ms
+        "[guard] 台账已记 pending（{start_ms} ~ {stop_ms}），提交中…"
     ));
 
     // 必到点直接复用 `dry_run` 那一份（`out.fixed`）：它是点位里 `type=2`
@@ -2901,18 +3204,17 @@ pub fn run_full(
     // 我们早先只发 `{points:[…]}`，少了 id / name / distance 三个字段——
     // 围栏 id 在真机报文里是**只**出现在这里的（runAreaId 是 -1），
     // 缺了它服务端就没有「这次跑的是哪个围栏」的凭据。
-    let geo_fences = out
-        .fence
-        .as_ref()
-        .map(|f| {
+    let geo_fences = out.fence.as_ref().map_or_else(
+        || "[]".into(),
+        |f| {
             super::fence::geo_fence_json(
                 f.selected.run_area_id,
                 f.selected.fence_id,
                 &f.selected.name,
                 &f.selected.polygons[0],
             )
-        })
-        .unwrap_or_else(|| "[]".into());
+        },
+    );
 
     let params = super::submit::SubmitParams {
         uid: uid.clone(),
@@ -2932,11 +3234,7 @@ pub fn run_full(
         // 真机样本证明这个接口也发 -1，不改）。`fixed_point_json` 那个
         // envelope 里的 `runAreaId` 由 submit::build 单独处理成 -1（真机值），
         // 见 submit::payload_run_area_id。
-        run_area_id: out
-            .fence
-            .as_ref()
-            .map(|f| f.selected.run_area_id)
-            .unwrap_or(-1),
+        run_area_id: out.fence.as_ref().map_or(-1, |f| f.selected.run_area_id),
         geo_fences_json: geo_fences,
         total_ascent: 0,
         alt_range: p.alt_range,
@@ -3009,10 +3307,16 @@ pub fn run_full(
             .map(|f| {
                 format!(
                     "{}:{}#{}(isFixed={})",
-                    f.get("position").and_then(|v| v.as_i64()).unwrap_or(-1),
+                    f.get("position")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(-1),
                     f.get("pointName").and_then(|v| v.as_str()).unwrap_or(""),
-                    f.get("id").and_then(|v| v.as_i64()).unwrap_or(-1),
-                    f.get("isFixed").and_then(|v| v.as_i64()).unwrap_or(-1),
+                    f.get("id")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(-1),
+                    f.get("isFixed")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(-1),
                 )
             })
             .collect();
@@ -3030,7 +3334,7 @@ pub fn run_full(
     log("[submit] 提交成绩…");
     // runes/runef 关联头：策略下发时刻+uid、运行uuid+开始时刻
     let runes = format!("{}{}", out.policy.timestamp, uid);
-    let runef = format!("{}{}", uuid, start_ms);
+    let runef = format!("{uuid}{start_ms}");
     let data = match super::submit::save_record_detailed(client, &body, &runes, &runef) {
         Ok(d) => d,
         Err(f) => {
@@ -3115,7 +3419,7 @@ pub fn run_full(
     }
     out.obs_keys = keys;
 
-    log(&format!("  静默窗口 {} 秒内不要再发跑步请求", SILENCE_SEC));
+    log(&format!("  静默窗口 {SILENCE_SEC} 秒内不要再发跑步请求"));
 
     // ⑩ 回读服务端判定。
     //
@@ -3129,11 +3433,14 @@ pub fn run_full(
     if let Some(rrid) = out.record_id {
         match super::records::get_record(client, rrid) {
             Ok(d) => {
-                let num = |k: &str| d.get(k).and_then(|v| v.as_f64());
-                let cheat = d.get("isCheat").and_then(|v| v.as_i64()).unwrap_or(-1);
+                let num = |k: &str| d.get(k).and_then(serde_json::Value::as_f64);
+                let cheat = d
+                    .get("isCheat")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(-1);
                 let step_st = d
                     .get("stepFreqStatus")
-                    .and_then(|v| v.as_i64())
+                    .and_then(serde_json::Value::as_i64)
                     .unwrap_or(-1);
                 let vd = num("validDis");
                 let td = num("totalDis");
@@ -3155,7 +3462,10 @@ pub fn run_full(
                 }
                 // 记录状态：服务端把分类写在这里（App 记录列表的标签就来自它）。
                 // 0=正常；其余按探测报告的状态枚举解释，未知值原样显示。
-                let st = d.get("status").and_then(|v| v.as_i64()).unwrap_or(-1);
+                let st = d
+                    .get("status")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(-1);
                 let st_label = match st {
                     0 => "正常",
                     1 => "作弊",
@@ -3175,12 +3485,15 @@ pub fn run_full(
                 }
                 log(&format!(
                     "√ [verify] 服务端判定：status={st}({st_label}) isCheat={cheat} stepFreqStatus={step_st} validDis={}/{}",
-                    vd.map(|x| format!("{x:.0}m")).unwrap_or_else(|| "?".into()),
-                    td.map(|x| format!("{x:.0}m")).unwrap_or_else(|| "?".into())
+                    vd.map_or_else(|| "?".into(), |x| format!("{x:.0}m")),
+                    td.map_or_else(|| "?".into(), |x| format!("{x:.0}m"))
                 ));
                 if let Some(list) = d.get("reasonList").and_then(|v| v.as_array()) {
                     for r in list {
-                        let ok = r.get("complete").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let ok = r
+                            .get("complete")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(true);
                         let reason = r.get("reason").and_then(|v| v.as_str()).unwrap_or("");
                         log(&format!("  · {} {}", if ok { "✓" } else { "✗" }, reason));
                         if !ok {
@@ -3235,6 +3548,7 @@ pub fn run_full(
 pub const SILENCE_SEC: i64 = 600;
 
 /// 判断距离上次提交是否已过静默窗口。
+#[must_use]
 pub fn silence_ok(last_submit_ms: i64, now_ms: i64) -> bool {
     now_ms - last_submit_ms >= SILENCE_SEC * 1000
 }
@@ -3248,13 +3562,13 @@ pub fn omit_five_point_for_free_run(body: &mut Value, free_run: bool) -> bool {
         return false;
     }
     body.as_object_mut()
-        .map(|o| o.remove("fivePointJson").is_some())
-        .unwrap_or(false)
+        .is_some_and(|o| o.remove("fivePointJson").is_some())
 }
 
 /// 构造 OBS 明细载荷。
 ///
 /// 服务端详情页会读这个对象来画轨迹，字段名要和 App 一致。
+#[must_use]
 pub fn detail_payload(
     points: &[crate::track::TrackPoint],
     sim: &crate::track::SimResult,
@@ -3326,6 +3640,7 @@ pub fn detail_payload(
 // OBS 明细要 10 个字段，每个都来自不同的数据源（模拟结果、账号标识、时间
 // 窗口、uuid、点位数组），拆结构体只会把这些东西再包一层而不会减少耦合，
 // 所以这里保持平铺。
+#[must_use]
 pub fn detail_payload_rrid(
     sim: &crate::track::SimResult,
     uid: &str,
@@ -3351,10 +3666,11 @@ pub fn detail_payload_rrid(
     // 等于告诉服务端「这条轨迹没有分段信息」——而圈配速、分段审核都读它。
     // 与点位同源：直接从即将上传的 pts 反解 totalDis/totalTime/bdA，
     // 步数按里程比例从 totalSteps 分配（真机点位里没有 steps 字段）。
-    let laps = super::submit::build_laps_from_points(pts, start_ms, sim.total_steps as i64);
+    let laps = super::submit::build_laps_from_points(pts, start_ms, i64::from(sim.total_steps));
     // 分段配速：真机是「起步段 + 20 秒窗口 + 收尾段」，`avgSpeed` 填配速
     // （分/公里）而不是 m/s。这里和点位同源，段里程之和精确等于 totalDis。
-    let segments = super::submit::build_segments_from_points(pts, start_ms, sim.total_steps as i64);
+    let segments =
+        super::submit::build_segments_from_points(pts, start_ms, i64::from(sim.total_steps));
     let run_wrap = json!({
         "allLocJson": serde_json::to_string(pts).unwrap_or_else(|_| "[]".into()),
         "useZip": false,
@@ -3407,6 +3723,11 @@ fn gz_json(v: &Value) -> String {
 }
 
 /// 生成两个 objectKey 并上传。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn upload_detail(
     client: &Client,
     payload: &Value,
@@ -3534,9 +3855,9 @@ mod tests {
         let start_ms = 1_793_966_000_000i64;
         let pts: Vec<crate::track::TrackPoint> = (0..50)
             .map(|i| crate::track::TrackPoint {
-                lat: 31.23 + i as f64 * 5.0 / 111320.0,
+                lat: 31.23 + f64::from(i) * 5.0 / 111_320.0,
                 lon: 121.47,
-                time_ms: start_ms + i as i64 * 1500,
+                time_ms: start_ms + i64::from(i) * 1500,
             })
             .collect();
         let sim = crate::track::SimResult {
@@ -3558,6 +3879,7 @@ mod tests {
         // 没有 extension_json——早先按两处参考实现多发了第 11 个键。
         assert_eq!(keys.len(), 10, "必须是 10 个键，实际 {keys:?}");
         assert!(v.get("extension_json").is_none(), "真机没有 extension_json");
+        // 键名清单来自真机抓包（协议事实）。
         for k in [
             "rrid",
             "uuid",
@@ -3709,6 +4031,128 @@ mod tests {
         assert!(
             got.iter().any(|l| l.contains("标准 400m")),
             "应该走标准跑道那条分支：{got:?}"
+        );
+    }
+
+    /// 造一个 major×minor 矩形四角的打卡点（用来喂外框形状判据）。
+    ///
+    /// 沿用上面那条测试的坐标约定：**长轴在东西向**（经度），短轴在南北向（纬度）。
+    fn rect_checkpoints(major: f64, minor: f64) -> Vec<Checkpoint> {
+        let (lat0, lng0) = (47.386, 103.956);
+        let klat = crate::track::geo::m_per_deg_lat(lat0);
+        let klng = crate::track::geo::m_per_deg_lng(lat0);
+        let (dx, dy) = (major / 2.0, minor / 2.0);
+        [(-dx, -dy), (dx, -dy), (dx, dy), (-dx, dy)]
+            .into_iter()
+            .map(|(x, y)| Checkpoint {
+                lat: lat0 + y / klat,
+                lng: lng0 + x / klng,
+                glat: lat0 + y / klat,
+                glon: lng0 + x / klng,
+                name: "P".into(),
+            })
+            .collect()
+    }
+    /// issue #37：**太圆**的外框不该按跑道拟合。
+    ///
+    /// 长宽比之前只有上限没有下限，123×86（1.43）这种形状会漏过去；而且它
+    /// 正好卡在「小场拟合」的两个容差之间（|123-160|=37<30 不成立，但
+    /// 130.8×93.5 是 29.2<30 与 18.5<20 两边都擦边命中）⇒ 按半径 26m 生成
+    /// （真跑道 36.8）⇒ 打卡点落到圈外 ⇒ 只能硬吸附 ⇒ 里程缩水 11.6%、
+    /// 点位顺序乱，服务端按「按顺序通过所有点位」判失败。
+    ///
+    /// ⚠️ **但它也不该退回「路线规划」**：那条是「折线 + 每段一条鼓出弧」，
+    /// 在图上是一团交叠的乱线（实测上报尺度上 >25° 的急转 41 处、>60° 24 处、
+    /// 最大 152°）⇒ 一样会被服务端判「运动数据有问题」（type=0）。
+    ///
+    /// ⇒ 改走「按点位数组序穿过全部打卡点的闭合样条环」：同样是绕圈，
+    /// 但穿过点位、全程光滑，里程与点位首次经过次序都成立。
+    /// 服务端实测（2026-11-30，rrid 1380439984）：这样提交后
+    /// status=0 / isCheat=0 / reasonList 五项全 PASS，**无 type=0**。
+    #[test]
+    fn stadium_too_round_frame_falls_back_to_loop_track() {
+        for (major, minor) in [(123.0, 86.0), (130.8, 93.5)] {
+            let cps = rect_checkpoints(major, minor);
+            let logs: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+            let l2 = std::rc::Rc::clone(&logs);
+            let mut log = move |s: &str| l2.borrow_mut().push(s.to_string());
+            let r = try_stadium_track(&cps, &[], 2000.0, 10.0, 42, &mut log);
+            drop(log);
+            assert!(
+                r.is_some(),
+                "外框 {major}×{minor}m 太圆（长宽比 {:.2}），应改走闭合样条环",
+                major / minor
+            );
+            assert!(
+                logs.borrow().iter().any(|l| l.contains("太圆")),
+                "应该说明是「太圆」而改走样条环：{:?}",
+                logs.borrow()
+            );
+        }
+    }
+
+    /// 160×75 的外框不该被新加的长宽比下限挡掉（长宽比 2.13，远在 1.5 之上）。
+    ///
+    /// ⚠️ 这条**测的不是小场分支**：标准 400m 的容差是长 ±28 / 宽 ±22，
+    /// |160-177|=17、|75-92.5|=17.5 都落在容差里 ⇒ 160×75 先被
+    /// 「标准 400m」分支认走。所以它守的是「新下限不误伤标准分支」。
+    /// 真正走小场分支的用 140×65（见下一条）。
+    #[test]
+    fn stadium_160x75_not_rejected_by_aspect_floor() {
+        let cps = rect_checkpoints(160.0, 75.0);
+        let logs: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let l2 = std::rc::Rc::clone(&logs);
+        let mut log = move |s: &str| l2.borrow_mut().push(s.to_string());
+        let r = try_stadium_track(&cps, &[], 2000.0, 10.0, 42, &mut log);
+        drop(log);
+        assert!(r.is_some(), "160×75 不该被长宽比下限挡掉");
+        assert!(
+            !logs.borrow().iter().any(|l| l.contains("太圆")),
+            "160×75 的长宽比是 2.13，不该被判成太圆：{:?}",
+            logs.borrow()
+        );
+    }
+
+    /// 小场分支必须真的被走到。
+    ///
+    /// 140×65 不满足标准跑道尺寸（长轴差 37m > 容差 28m），但满足小场的
+    /// 尺寸（|140-160|=20<30、|65-75|=10<20）、短轴（65 ≤ 140×0.55=77）
+    /// 与形状条件 ⇒ 必须进「280m 校内小场」分支。
+    ///
+    /// 断言落在日志上（小场分支的日志先输出，不依赖后面的贴合检查结果）。
+    #[test]
+    fn stadium_small_oval_branch_is_reached() {
+        let cps = rect_checkpoints(140.0, 65.0);
+        let logs: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let l2 = std::rc::Rc::clone(&logs);
+        let mut log = move |s: &str| l2.borrow_mut().push(s.to_string());
+        let _ = try_stadium_track(&cps, &[], 2000.0, 10.0, 42, &mut log);
+        drop(log);
+        assert!(
+            logs.borrow().iter().any(|l| l.contains("280m 校内小场")),
+            "140×65 应进入小场分支：{:?}",
+            logs.borrow()
+        );
+    }
+
+    /// 「小场」分支要的是**形状**，不是两个独立容差各自擦边。
+    ///
+    /// 135×85（长宽比 1.59）会落进小场分支的两个容差里
+    /// （|135-160|=25<30、|85-75|=10<20），但短轴占了长轴的 0.63 ——
+    /// 真实小场是 160×75、短轴只占 0.47。按半径 26m 生成会把打卡点甩到圈外，
+    /// 所以「短轴明显短于长轴」这条形状一致性要一起判。
+    #[test]
+    fn stadium_does_not_fit_a_roundish_frame_as_small_oval() {
+        let cps = rect_checkpoints(135.0, 85.0);
+        let logs: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let l2 = std::rc::Rc::clone(&logs);
+        let mut log = move |s: &str| l2.borrow_mut().push(s.to_string());
+        let _ = try_stadium_track(&cps, &[], 2000.0, 10.0, 42, &mut log);
+        drop(log);
+        assert!(
+            !logs.borrow().iter().any(|l| l.contains("小场")),
+            "135×85 的短轴占长轴 0.63，不该按 280m 小场（半径 26m）生成：{:?}",
+            logs.borrow()
         );
     }
 
@@ -3879,7 +4323,7 @@ mod tests {
         let clean = 2.0 * spec.straight + 2.0 * std::f64::consts::PI * spec.radius;
         let clean_total = clean * spec.laps;
         for spacing in [5.2f64, 10.0, 14.9] {
-            for seed in [42u64, 20261119, 7] {
+            for seed in [42u64, 20_261_119, 7] {
                 let pts = crate::track::campus_oval_track((47.386, 103.956), &spec, spacing, seed);
                 let len = crate::track::geo::path_length(&pts);
                 assert!(
@@ -4003,9 +4447,9 @@ mod tests {
         let start_ms = 1_794_561_660_939i64;
         let pts: Vec<crate::track::TrackPoint> = (0..50)
             .map(|i| crate::track::TrackPoint {
-                lat: 31.23 + i as f64 * 5.0 / 111_320.0,
+                lat: 31.23 + f64::from(i) * 5.0 / 111_320.0,
                 lon: 121.47,
-                time_ms: start_ms + i as i64 * 1500,
+                time_ms: start_ms + i64::from(i) * 1500,
             })
             .collect();
         let sim = crate::track::SimResult {
@@ -4543,7 +4987,7 @@ mod tests {
         let klng = crate::track::geo::m_per_deg_lng(lat0);
         (0..360)
             .map(|d| {
-                let a = (d as f64).to_radians();
+                let a = f64::from(d).to_radians();
                 (lat0 + 40.0 * a.sin() / klat, lng0 + 40.0 * a.cos() / klng)
             })
             .collect()
@@ -4582,6 +5026,33 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn spatial_stadium_mode_uses_perimeter_order() {
+        let base = rounded_rect_points(160.0, 75.0);
+        let cps = vec![
+            base[0].clone(),
+            base[2].clone(),
+            base[1].clone(),
+            base[3].clone(),
+        ];
+        let mut log = |_s: &str| {};
+        let track = stadium_spatial_track(&cps, &[], 2000.0, 5.0, 7, &mut log)
+            .expect("spatial route should be available");
+        let mut visits: Vec<_> = cps
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let first = track
+                    .iter()
+                    .position(|&p| crate::track::geo::distance(p, (c.lat, c.lng)) < 5.0)
+                    .expect("checkpoint on spatial route");
+                (i, first)
+            })
+            .collect();
+        visits.sort_by_key(|&(_, first)| first);
+        let order: Vec<_> = visits.iter().map(|&(i, _)| i).collect();
+        assert_eq!(order, vec![0, 2, 1, 3]);
+    }
     /// issue #37：123×86 这类外框长宽比放行，但点位数组序与绕圈序不一致 → 闸拒。
     #[test]
     fn order_gate_rejects_out_of_order() {
@@ -4678,7 +5149,7 @@ mod tests {
         let logs: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
         let l2 = std::rc::Rc::clone(&logs);
         let mut log = move |s: &str| l2.borrow_mut().push(s.to_string());
-        warn_point_order(&seen, &mut log);
+        warn_point_order(&seen, false, &mut log);
         drop(log);
         let got = logs.borrow();
         assert!(
@@ -4698,7 +5169,7 @@ mod tests {
         let logs: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
         let l2 = std::rc::Rc::clone(&logs);
         let mut log = move |s: &str| l2.borrow_mut().push(s.to_string());
-        warn_point_order(&seen, &mut log);
+        warn_point_order(&seen, false, &mut log);
         drop(log);
         let got = logs.borrow();
         assert!(
@@ -4711,6 +5182,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn spatial_order_diagnostic_is_not_called_an_error() {
+        let seen = vec![
+            (0usize, 10i64, "A".to_string()),
+            (1usize, 30i64, "B".to_string()),
+            (2usize, 20i64, "C".to_string()),
+        ];
+        let logs: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let sink = std::rc::Rc::clone(&logs);
+        let mut log = move |s: &str| sink.borrow_mut().push(s.to_string());
+        warn_point_order(&seen, true, &mut log);
+        drop(log);
+        let got = logs.borrow();
+        assert!(got.iter().any(|line| line.contains("显式选择")));
+        assert!(!got.iter().any(|line| line.contains("顺序错误")));
+    }
     /// 逆序提示必须带**证据等级**：上游 issue #37 的意见——别用断言语气写
     /// 推断（自检全绿 ≠ 服务端会判过；没配这条规则的学校也不适用）。
     #[test]
@@ -4722,7 +5209,7 @@ mod tests {
         let logs: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
         let l2 = std::rc::Rc::clone(&logs);
         let mut log = move |s: &str| l2.borrow_mut().push(s.to_string());
-        warn_point_order(&seen, &mut log);
+        warn_point_order(&seen, false, &mut log);
         drop(log);
         let got = logs.borrow();
         assert!(

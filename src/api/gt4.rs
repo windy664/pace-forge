@@ -1,4 +1,26 @@
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::doc_markdown,
+    reason = "文档里这些是专有名词和路径，加反引号会把正文切碎"
+)]
+#![allow(
+    clippy::format_collect,
+    reason = "逐段拼接是为了和真机报文对齐，不是通用格式化"
+)]
+#![allow(
+    clippy::format_push_string,
+    reason = "逐段拼接是为了与真机报文逐字节对齐，换行和分隔由后续片段决定"
+)]
+#![allow(
+    clippy::match_wildcard_for_single_variants,
+    reason = "枚举将来会加变体，这里必须显式走通配兜底"
+)]
+
 //! GT4 滑块验证（极验 v4，全程本地）。
+//! 本文件包含衍生自 `NekoSportsWorldTool`（CC BY-NC 4.0）的代码，见 `THIRD-PARTY.md`。
 //!
 //! 流程：
 //! ```text
@@ -14,7 +36,7 @@
 //! 注意：这条链路直连 `gcaptcha4.geetest.com`，**不经过**运动世界的加密信封。
 
 use crate::error::{Error, ErrorKind};
-use rand::Rng;
+use rand::RngExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -46,11 +68,43 @@ fn truncate(s: &str, n: usize) -> String {
 /// jsbn 28bit limb 数组 → RSA 公钥（e=65537）。
 fn gee_rsa_public_key() -> rsa::RsaPublicKey {
     const LIMBS: [u32; 37] = [
-        134982529, 254232810, 164556709, 234907349, 134685994, 35463984, 258277946, 12518857,
-        44638621, 93783641, 212253739, 62792472, 186688352, 109500232, 182488077, 261196188,
-        26354094, 103248217, 106891695, 165771045, 41530993, 263704736, 111785174, 12753611,
-        232116673, 155524985, 218291229, 122452343, 248250238, 118739550, 251169095, 129059733,
-        149835464, 5498868, 71719731, 154456417, 49635,
+        134_982_529,
+        254_232_810,
+        164_556_709,
+        234_907_349,
+        134_685_994,
+        35_463_984,
+        258_277_946,
+        12_518_857,
+        44_638_621,
+        93_783_641,
+        212_253_739,
+        62_792_472,
+        186_688_352,
+        109_500_232,
+        182_488_077,
+        261_196_188,
+        26_354_094,
+        103_248_217,
+        106_891_695,
+        165_771_045,
+        41_530_993,
+        263_704_736,
+        111_785_174,
+        12_753_611,
+        232_116_673,
+        155_524_985,
+        218_291_229,
+        122_452_343,
+        248_250_238,
+        118_739_550,
+        251_169_095,
+        129_059_733,
+        149_835_464,
+        5_498_868,
+        71_719_731,
+        154_456_417,
+        49635,
     ];
     let dv = rsa::BigUint::from(1u8) << 28usize;
     let mut n = rsa::BigUint::from(0u8);
@@ -62,7 +116,7 @@ fn gee_rsa_public_key() -> rsa::RsaPublicKey {
 }
 
 /// 4 个随机 hex 字符。
-fn four_random_chart(rng: &mut impl Rng) -> String {
+fn four_random_chart(rng: &mut impl RngExt) -> String {
     let v = crate::number::f64_to_i64((65536.0 * (1.0 + rng.random::<f64>())).trunc())
         .and_then(crate::number::i64_to_u32)
         .unwrap_or(65_536);
@@ -71,11 +125,11 @@ fn four_random_chart(rng: &mut impl Rng) -> String {
 }
 
 /// 16 个随机 hex 字符。
-fn get_str_16(rng: &mut impl Rng) -> String {
+fn get_str_16(rng: &mut impl RngExt) -> String {
     (0..4).map(|_| four_random_chart(rng)).collect()
 }
 
-/// PoW 尝试次数上限：bits=5 时命中概率约 1/256，正常几百次内就能找到；
+/// `PoW` 尝试次数上限：bits=5 时命中概率约 1/256，正常几百次内就能找到；
 /// 异常参数下不能死循环占满一个线程。
 const POW_MAX_ATTEMPTS: u64 = 200_000;
 
@@ -118,7 +172,7 @@ fn get_pow_nonce(
     }
 }
 
-/// pow_msg = version|bits|hashfunc|datetime|captchaId|lot||nonce。
+/// `pow_msg` = version|bits|hashfunc|datetime|captchaId|lot||nonce。
 fn get_pow_msg(
     pow_detail: &Value,
     captcha_id: &str,
@@ -138,7 +192,7 @@ fn get_pow_msg(
     Ok(format!("{base}{nonce}"))
 }
 
-/// pow_sign = sha256(pow_msg) hex。
+/// `pow_sign` = `sha256(pow_msg)` hex。
 fn get_pow_sign(pow_msg: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(pow_msg.as_bytes());
@@ -160,7 +214,7 @@ fn bytes_to_hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// RSA PKCS1v15 加密 → hex。
+/// RSA `PKCS1v15` 加密 → hex。
 fn encrypt_data(pub_key: &rsa::RsaPublicKey, plaintext: &str) -> Result<String, Error> {
     // rsa 0.9 still consumes rand_core 0.6, which is a different type from rand 0.9's
     // ThreadRng; Pkcs1v15 encryption is deterministic anyway, so hand it rsa's OsRng.
@@ -223,6 +277,11 @@ fn jsonp_value(text: &str) -> Result<Value, Error> {
 }
 
 /// 完整 GT4 求解（带重试）。返回 `{lotNumber, captchaOutput, passToken, genTime}`。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn solve_gt4(captcha_id: &str, log: &mut dyn FnMut(&str)) -> Result<Value, Error> {
     let mut last_err = String::new();
     for attempt in 1..=5 {
@@ -243,10 +302,7 @@ fn solve_once(captcha_id: &str, log: &mut dyn FnMut(&str)) -> Result<Value, Erro
     let challenge: String = super::client::uuid_v4().replace('-', "");
     let callback = format!("geetest_{}", crate::crypto::envelope::now_ms());
     let load_url = format!(
-        "{GEE_HOST}/load?callback={cb}&captcha_id={cid}&challenge={ch}&client_type=web&risk_type=slide&lang=zh",
-        cb = callback,
-        cid = captcha_id,
-        ch = challenge
+        "{GEE_HOST}/load?callback={callback}&captcha_id={captcha_id}&challenge={challenge}&client_type=web&risk_type=slide&lang=zh"
     );
     let resp = agent
         .get(&load_url)
@@ -355,7 +411,7 @@ fn urlencode(s: &str) -> String {
     for b in s.as_bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*b as char)
+                out.push(*b as char);
             }
             _ => out.push_str(&format!("%{b:02X}")),
         }

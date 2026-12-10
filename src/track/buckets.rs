@@ -1,3 +1,20 @@
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "浮点取整与窄化发生在坐标、像素和桶下标上，输入已由 1e4 级尺寸与 ±180° 坐标界定"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "i64/usize 互转只发生在时间戳与下标，值域小于 2^31"
+)]
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "先转无符号的都是长度、计数与时间差，负数在此前已过滤"
+)]
+
 //! 10 秒分桶。
 //!
 //! 服务端的反作弊核心在这两个数组上，不是总量：
@@ -67,6 +84,7 @@ pub struct StepBucket {
 /// 按 10 秒切桶，统计每个桶的位移。
 ///
 /// `points` 必须是 (lat, lon, 毫秒时间戳) 且按时间递增。
+#[must_use]
 pub fn speed_buckets(
     points: &[(f64, f64, i64)],
     start_ms: i64,
@@ -120,6 +138,7 @@ pub fn speed_buckets(
 ///
 /// `jitter` 是均匀抖动幅度（如 0.18 表示 ±18%），由调用方用固定种子生成，
 /// 保证可复现。
+#[must_use]
 pub fn step_buckets(
     start_ms: i64,
     total_sec: i64,
@@ -136,7 +155,7 @@ pub fn step_buckets(
         })
         .collect();
     let wsum: f64 = weights.iter().sum();
-    for w in weights.iter_mut() {
+    for w in &mut weights {
         *w /= wsum;
     }
 
@@ -145,7 +164,7 @@ pub fn step_buckets(
     // 原来用 `round()` 再「把误差全补到最后一个桶」——1843 步 / 72 桶时
     // 每项四舍五入成 26，总和 1872，误差 -29 全压到末桶，末桶变成 **-3**。
     // 报文里出现负步数是硬伤，服务端一眼就能看到。
-    let exact: Vec<f64> = weights.iter().map(|w| w * total_steps as f64).collect();
+    let exact: Vec<f64> = weights.iter().map(|w| w * f64::from(total_steps)).collect();
     let mut counts: Vec<i32> = exact.iter().map(|v| v.floor() as i32).collect();
     let mut remain: i32 = total_steps - counts.iter().sum::<i32>();
     if remain > 0 {
@@ -211,6 +230,7 @@ pub fn step_buckets(
 }
 
 /// 生成长度 `n` 的固定抖动序列（±`amp`），值域 [0.85, 1.15] 之外会被夹住。
+#[must_use]
 pub fn make_jitter(n: usize, amp: f64, seed: u64) -> Vec<f64> {
     let mut state = seed | 1;
     (0..n)
@@ -219,7 +239,7 @@ pub fn make_jitter(n: usize, amp: f64, seed: u64) -> Vec<f64> {
             state ^= state >> 12;
             state ^= state << 25;
             state ^= state >> 27;
-            let r = (state.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64;
+            let r = (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64;
             (r * 2.0 - 1.0) * amp
         })
         .collect()
@@ -234,6 +254,7 @@ pub fn make_jitter(n: usize, amp: f64, seed: u64) -> Vec<f64> {
 ///
 /// 这个 8 不是从点位那边套过来的：点位 `su=19`（86 秒内的 19 个采样点），
 /// 桶 `su=8`，两者是同一个时间窗口在两张不同网格上的落点。
+#[must_use]
 pub fn bucket_startup(total_sec: i64) -> usize {
     (super::startup_sec(total_sec) / 10).max(0) as usize
 }
@@ -283,12 +304,11 @@ pub fn apply_obs_ids(
     // 真机 id 是服务端自增列（1628 起）。客户端只需落在同量级、且同一条
     // 记录内连续递增，所以按 rrid + 起始时间派生一个稳定偏移。
     let base =
-        1600 + (((rrid as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ start_ms as u64) % 400) as i64;
+        1600 + (((rrid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ start_ms as u64) % 400) as i64;
     let n = speed.len().max(steps.len());
     let total_sec = speed
         .last()
-        .map(|b| (b.end_time - start_ms) / 1000)
-        .unwrap_or(10)
+        .map_or(10, |b| (b.end_time - start_ms) / 1000)
         .max(10);
     let su = bucket_startup(total_sec);
     for (i, b) in speed.iter_mut().enumerate() {
@@ -544,8 +564,8 @@ mod tests {
         // 273 点 / 720 秒，非均匀采样
         let pts: Vec<(f64, f64, i64)> = (0..273)
             .map(|i| {
-                let t = 1_790_000_000_000 + i as i64 * 2640;
-                (31.2304 + i as f64 * 7.0 / 111_320.0, 101.4737, t)
+                let t = 1_790_000_000_000 + i64::from(i) * 2640;
+                (31.2304 + f64::from(i) * 7.0 / 111_320.0, 101.4737, t)
             })
             .collect();
         let total: f64 = pts
@@ -568,8 +588,8 @@ mod tests {
     fn no_empty_buckets_on_normal_track() {
         let pts: Vec<(f64, f64, i64)> = (0..273)
             .map(|i| {
-                let t = 1_790_000_000_000 + i as i64 * 2640;
-                (31.2304 + i as f64 * 7.0 / 111_320.0, 101.4737, t)
+                let t = 1_790_000_000_000 + i64::from(i) * 2640;
+                (31.2304 + f64::from(i) * 7.0 / 111_320.0, 101.4737, t)
             })
             .collect();
         let b = speed_buckets(&pts, 1_790_000_000_000, 720);

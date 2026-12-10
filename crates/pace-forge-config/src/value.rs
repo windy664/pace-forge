@@ -63,6 +63,7 @@ pub enum Source {
 
 impl Source {
     /// 给人看的来源名，用在「非默认开关」那行提示里。
+    #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Source::Default => "默认",

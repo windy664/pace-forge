@@ -1,0 +1,24 @@
+[package]
+name = "pace-forge-protocol"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "pace-forge 的协议基础层：类型化错误、数字转换约定与 NetSecKit 加密（信封/验签/派生）"
+license = "MIT"
+
+[dependencies]
+thiserror = "2"
+serde.workspace = true
+serde_json.workspace = true
+# 加密：NetSecKit 4.2.4 请求封包与响应解密
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
+rsa = { version = "0.9", features = ["sha2"] }
+# md-5 为协议强制（厂商报文摘要口径），非安全用途；安全哈希走 sha2。
+md-5 = "0.11"
+sha2 = "0.11"
+base64 = "0.22"
+rand = "0.10"
+
+[lints]
+workspace = true

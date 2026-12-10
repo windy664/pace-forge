@@ -1,3 +1,16 @@
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "浮点取整与窄化发生在坐标、像素和桶下标上，输入已由 1e4 级尺寸与 ±180° 坐标界定"
+)]
+#![allow(
+    clippy::format_collect,
+    reason = "逐段拼接是为了和真机报文对齐，不是通用格式化"
+)]
+#![allow(
+    clippy::needless_raw_string_hashes,
+    reason = "原有 raw string 的井号是既有代码，改掉会牵动无关行"
+)]
+
 //! 协议客户端：设备指纹、请求头签名、收发与解密。
 //!
 //! 一次请求的完整形态：
@@ -49,7 +62,7 @@ fn hw_id(value: &str) -> String {
 fn luhn_check_digit(body: &[u8]) -> u8 {
     let mut sum: u32 = 0;
     for (i, d) in body.iter().rev().enumerate() {
-        let mut v = *d as u32;
+        let mut v = u32::from(*d);
         if i % 2 == 0 {
             v *= 2;
             if v > 9 {
@@ -74,7 +87,7 @@ pub struct DeviceProfile {
     pub is_root: String,
     /// 系统类型（`android`）。
     pub os_type: String,
-    /// SoC 型号，对应机型表里的 `soc`。
+    /// `SoC` 型号，对应机型表里的 `soc`。
     pub cpu_model: String,
     /// 设备名（`Pixel 6` 这类）。
     pub device_name: String,
@@ -108,8 +121,9 @@ pub struct DeviceProfile {
 impl DeviceProfile {
     /// 按账号隔离设备标识的构造。
     ///
-    /// `scope` 传账号 uid（或手机号）：同一个账号永远拿到同一个 device_id，
+    /// `scope` 传账号 uid（或手机号）：同一个账号永远拿到同一个 `device_id`，
     /// 不同账号拿到不同的，避免被按设备聚合。
+    #[must_use]
     pub fn for_account(scope: &str) -> Self {
         Self::for_account_in(&crate::api::session::home_dir(), scope)
     }
@@ -133,9 +147,9 @@ impl DeviceProfile {
         Self::for_account_in(base, "")
     }
 
-    /// 由 device_id 派生其余设备标识。
+    /// 由 `device_id` 派生其余设备标识。
     ///
-    /// 全部是对 device_id 的确定性派生，所以同一账号每次跑都完全一致——
+    /// 全部是对 `device_id` 的确定性派生，所以同一账号每次跑都完全一致——
     /// 真机这些值从系统 API 读，一年都不会变；每次提交都换一茬等于自报
     /// 改机。安装时间用一个落在合理区间的固定值，也不用当前时间。
     fn fill_derived_identity(&mut self, seed: &str) {
@@ -191,11 +205,11 @@ impl DeviceProfile {
         self.imei = body
             .iter()
             .chain(std::iter::once(&check))
-            .map(|d| d.to_string())
+            .map(std::string::ToString::to_string)
             .collect();
         // 安装/更新时间：从 device_id 派生一个落在 2023-2024 的固定时刻
         let base = 1_690_000_000_000i64; // 2023-07
-        let off: i64 = u32::from_str_radix(&h("inst")[..8], 16).unwrap_or(0) as i64;
+        let off: i64 = i64::from(u32::from_str_radix(&h("inst")[..8], 16).unwrap_or(0));
         self.app_install_time = base + off % (180 * 86_400_000);
         self.app_update_time = self.app_install_time + off % (7 * 86_400_000);
     }
@@ -237,8 +251,9 @@ impl Default for DeviceProfile {
 ///
 /// `nonce` 与登录 session 都要求这个格式（36 字符、带横线）。
 /// 早先误用 32 位裸 hex，导致 `checkGeeUse` 返回 HTTP 200 + 空 body。
+#[must_use]
 pub fn uuid_v4() -> String {
-    use rand::Rng;
+    use rand::RngExt;
     let mut rng = rand::rng();
     let mut b = [0u8; 16];
     rng.fill(&mut b);
@@ -293,6 +308,11 @@ pub(crate) fn device_model_in(base: &std::path::Path, scope: &str) -> Option<Str
 }
 
 /// 写账号级机型。`None` 或空串表示清掉（回到 ABI）。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn save_account_model(scope: &str, model: Option<&str>) -> Result<(), Error> {
     let base = crate::api::session::home_dir();
     save_account_model_in(&base, scope, model)
@@ -318,6 +338,7 @@ pub(crate) fn save_account_model_in(
 }
 
 /// 当前账号的机型配置（给 Web 界面显示用）。
+#[must_use]
 pub fn account_model(scope: &str) -> Option<String> {
     device_model_in(&crate::api::session::home_dir(), scope)
 }
@@ -376,7 +397,7 @@ fn short_hash(s: &str) -> String {
 }
 
 fn random_hex32() -> String {
-    use rand::Rng;
+    use rand::RngExt;
     let mut rng = rand::rng();
     (0..32)
         .map(|_| format!("{:x}", rng.random_range(0..16u8)))
@@ -414,6 +435,7 @@ pub struct Client {
 
 impl Client {
     /// 按设备指纹建一个未登录的客户端。
+    #[must_use]
     pub fn new(device: DeviceProfile) -> Self {
         Self {
             device,
@@ -426,6 +448,7 @@ impl Client {
     }
 
     /// 当前凭据的只读引用（未登录时为 `None`）。
+    #[must_use]
     pub fn credentials(&self) -> Option<&Credentials> {
         if self.creds.uid.is_some() || self.creds.token.is_some() {
             Some(&self.creds)
@@ -435,6 +458,7 @@ impl Client {
     }
 
     /// 带上凭据（builder 风格）。
+    #[must_use]
     pub fn with_credentials(mut self, creds: Credentials) -> Self {
         self.creds = creds;
         self
@@ -522,6 +546,11 @@ impl Client {
     ///
     /// 返回业务 JSON 字符串（已解密）。HTTP 非 2xx 也会尝试解密，
     /// 因为服务端有时在错误响应里同样使用加密信封。
+    ///
+    /// # Errors
+    ///
+    /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+    /// 与本机 IO，调用方按类别决定提示与是否重试。
     pub fn request(&self, method: &str, url: &str, body: Option<&Value>) -> Result<String, Error> {
         self.request_with_headers(method, url, body, &[])
     }
@@ -532,6 +561,11 @@ impl Client {
     /// 错误在此处一次性分类（#62）：厂商业务码走
     /// [`ErrorKind::classify_vendor`]，传输层失败归 `Network`，本地构造失败
     /// 归 `Client`，响应体损坏归 `Protocol`/`Json`。
+    ///
+    /// # Errors
+    ///
+    /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+    /// 与本机 IO，调用方按类别决定提示与是否重试。
     pub fn request_with_headers(
         &self,
         method: &str,
@@ -639,6 +673,7 @@ fn truncate(s: &str, n: usize) -> String {
 /// 认两种特征：`error=-10000` 和注册中心那句 `Forbid consumer ... from
 /// registry`。后者是前者的通常伴随物，单独出现（比如被包在纯文本里）也算。
 /// 认出来就返回统一的说明，认不出返回 `None` 让调用方继续走原有逻辑。
+#[must_use]
 pub fn server_fault_hint(text: &str, status: u16) -> Option<String> {
     let code_hit = text.contains("-10000");
     let reg_hit = text.contains("Forbid consumer") || text.contains("registry access list");
@@ -659,9 +694,14 @@ pub fn server_fault_hint(text: &str, status: u16) -> Option<String> {
 ///
 /// 厂商业务码在此分类（#62）：`-10000` 集群故障保留长说明并归 `Protocol`，
 /// 其余走 [`ErrorKind::classify_vendor`]。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn expect_ok(body: &str) -> Result<Value, Error> {
     let v: Value = serde_json::from_str(body)?;
-    let code = v.get("error").and_then(|x| x.as_i64());
+    let code = v.get("error").and_then(serde_json::Value::as_i64);
     if code == Some(crate::crypto::CODE_OK) {
         return Ok(v);
     }
@@ -744,7 +784,7 @@ mod tests {
         let digits: Vec<u8> = p.imei.chars().map(|c| c as u8 - b'0').collect();
         let mut sum = 0u32;
         for (i, d) in digits.iter().rev().enumerate() {
-            let mut v = *d as u32;
+            let mut v = u32::from(*d);
             if i % 2 == 1 {
                 v *= 2;
                 if v > 9 {

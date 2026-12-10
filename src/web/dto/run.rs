@@ -136,7 +136,12 @@ impl PlanForm {
 
     /// 是否操场绕圈。
     pub(crate) fn prefer_stadium(&self) -> bool {
-        self.mode.as_deref() == Some("stadium")
+        matches!(self.mode.as_deref(), Some("stadium" | "stadium_spatial"))
+    }
+
+    /// 是否按操场空间环序经过点位。
+    pub(crate) fn stadium_spatial_order(&self) -> bool {
+        self.mode.as_deref() == Some("stadium_spatial")
     }
 
     /// 是否优先走道路。

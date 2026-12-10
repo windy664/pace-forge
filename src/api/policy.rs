@@ -1,3 +1,16 @@
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::doc_markdown,
+    reason = "文档里这些是专有名词和路径，加反引号会把正文切碎"
+)]
+#![allow(
+    clippy::needless_pass_by_value,
+    reason = "参数按值收是接口约定（axum 提取器 / marker 语义），改引用会引入不必要的生命周期"
+)]
+
 //! 跑步策略：`POST /api/v70103/runModePolicy`。
 //!
 //! 提交成绩前必须先拉这个接口，它给出三样必需的东西：
@@ -48,12 +61,17 @@ pub struct PolicyInfo {
     pub min_run_time: i64,
     /// 每日有效里程上限（米）。服务端 `runRuleModel.dayGoal`；0 = 未下发。
     pub daily_cap_m: i64,
-    /// 跑步冻结截止时间（毫秒戳）。`0` = 未冻结。
+    /// 跑步冻结截止时间（毫秒戳）；`None` = 服务端没下发这个字段。
     ///
     /// 服务端在 `runRuleModel.freezeRunTime` 里下发；> 当前时间说明账号处于
     /// 「跑步冻结」期，App 里连开始按钮都是倒计时的。冻结期提交只会往违规
     /// 名单里再加一条。依据：Nyx4 探测报告 §10.2（`runModePolicy.freezeRunTime`）。
-    pub freeze_run_time: i64,
+    ///
+    /// 三态（#73）：`None` 未下发 / `Some(0)` 明确没冻结 / `Some(t)` 冻结到 t。
+    /// 旧代码把三者折成 `0`，于是「字段没下发」也被报成「无冻结」——和
+    /// `cheatlist` 把「未知」报成「清白」是同一类错误。秒级戳（< 1e11）在
+    /// 解析时归一成毫秒：实测下发毫秒，但见过按秒下发的策略样本。
+    pub freeze_run_time: Option<i64>,
 }
 
 /// 从 policy 响应里取字段，兼容 `data` 包一层和直接平铺两种情况。
@@ -67,12 +85,17 @@ fn get_field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 /// 解析 policy 响应。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn parse_policy_response(biz: &Value) -> Result<PolicyInfo, Error> {
     let timestamp = get_field(biz, "timestamp")
-        .and_then(|t| t.as_i64())
+        .and_then(serde_json::Value::as_i64)
         .ok_or_else(|| ErrorKind::protocol("policy 响应缺 timestamp".into()))?;
     let policy = get_field(biz, "policy")
-        .and_then(|t| t.as_i64())
+        .and_then(serde_json::Value::as_i64)
         .unwrap_or(0);
     let rule = get_field(biz, "runRuleModel")
         .cloned()
@@ -80,9 +103,12 @@ pub fn parse_policy_response(biz: &Value) -> Result<PolicyInfo, Error> {
 
     let min_distance = rule
         .get("minDistance")
-        .and_then(|t| t.as_i64())
+        .and_then(serde_json::Value::as_i64)
         .unwrap_or(1000);
-    let valid_time = rule.get("validTime").and_then(|t| t.as_i64()).unwrap_or(0);
+    let valid_time = rule
+        .get("validTime")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
     // 配速区间：speedTop/speedBottom 的单位是「分/公里」。
     // 个别策略把它们放成秒或 m/s，按数量级判断：正常的分钟配速在 2~20 之间。
     let pace_range = parse_pace_range(&rule);
@@ -95,14 +121,33 @@ pub fn parse_policy_response(biz: &Value) -> Result<PolicyInfo, Error> {
         must_points: extract_must_points(biz),
         pace_range,
         step_range: parse_steo_range(&rule),
-        min_run_time: rule.get("minRunTime").and_then(|t| t.as_i64()).unwrap_or(0),
-        daily_cap_m: parse_daily_cap(&rule),
-        freeze_run_time: rule
-            .get("freezeRunTime")
-            .and_then(|t| t.as_i64())
-            // 有的版本放在顶层
-            .or_else(|| get_field(biz, "freezeRunTime").and_then(|t| t.as_i64()))
+        min_run_time: rule
+            .get("minRunTime")
+            .and_then(serde_json::Value::as_i64)
             .unwrap_or(0),
+        daily_cap_m: parse_daily_cap(&rule),
+        freeze_run_time: parse_freeze(&rule, biz),
+    })
+}
+
+/// 冻结截止时刻（毫秒）。`None` = 服务端没下发这个字段。
+///
+/// 三个值分开（#73）：没下发 ≠ 没冻结。`Some(0)` 才是服务端明确说「不在冻结期」。
+fn parse_freeze(rule: &Value, biz: &Value) -> Option<i64> {
+    let raw = rule
+        .get("freezeRunTime")
+        .and_then(serde_json::Value::as_i64)
+        // 有的版本放在顶层
+        .or_else(|| get_field(biz, "freezeRunTime").and_then(serde_json::Value::as_i64))?;
+    if raw <= 0 {
+        return Some(0);
+    }
+    // 秒级戳（1.7e9 量级）和毫秒级戳（1.7e12 量级）差三个数量级，1e11 足够分开。
+    // 不归一的话，秒级戳永远小于「现在」，冻结会被静默读成「已结束」。
+    Some(if raw < 100_000_000_000 {
+        raw.saturating_mul(1000)
+    } else {
+        raw
     })
 }
 
@@ -131,6 +176,7 @@ pub const DEFAULT_DAILY_CAP_M: i64 = 5000;
 ///
 /// `runMode=1` 的 policy 在有效时段外会回 11016（实测凌晨就是），
 /// 但 `dayGoal` 各模式一致，所以主模式失败时用 `runMode=2` 兜一次。
+#[must_use]
 pub fn daily_cap_m(client: &Client, run_mode: i64) -> (i64, String) {
     let mut modes = vec![run_mode];
     if run_mode != 2 {
@@ -150,8 +196,8 @@ pub fn daily_cap_m(client: &Client, run_mode: i64) -> (i64, String) {
 }
 
 fn parse_steo_range(rule: &Value) -> Option<(i64, i64)> {
-    let top = rule.get("stepTop").and_then(|v| v.as_f64())?;
-    let bottom = rule.get("stepBottom").and_then(|v| v.as_f64())?;
+    let top = rule.get("stepTop").and_then(serde_json::Value::as_f64)?;
+    let bottom = rule.get("stepBottom").and_then(serde_json::Value::as_f64)?;
     let (a, b) = (
         crate::number::round_to_i64(bottom)?,
         crate::number::round_to_i64(top)?,
@@ -201,6 +247,7 @@ fn num_of(v: &Value) -> Option<f64> {
 /// `glat/glon`（GCJ-02）——两端点都实测出现过「只填 GCJ、BD 置 0」的情况。
 pub fn extract_must_points(v: &Value) -> Vec<(f64, f64)> {
     let data = v.get("data").unwrap_or(v);
+    // 候选键名全部来自服务端围栏报文的实测字段（协议事实，非任何上游的表达）。
     for name in [
         "pointList",
         "runPointList",
@@ -229,6 +276,7 @@ pub fn extract_must_points(v: &Value) -> Vec<(f64, f64)> {
 ///
 /// 服务端点位同时给了 BD-09（lat/lon）和 GCJ-02（glat/glon）。高德地图
 /// 用的是 GCJ-02 网格，前端要按这套坐标摆放才和瓦片对齐，所以单独取一份。
+#[must_use]
 pub fn point_gcj(p: &Value) -> Option<(f64, f64)> {
     let (ga, go) = (field_num(p, &["glat"]), field_num(p, &["glon"]));
     match (ga, go) {
@@ -242,6 +290,7 @@ pub fn point_gcj(p: &Value) -> Option<(f64, f64)> {
 }
 
 /// 从点位 JSON 里取 `(lat, lon)`，字段名兼容 `latitude` 等写法。
+#[must_use]
 pub fn point_xy(p: &Value) -> Option<(f64, f64)> {
     let lat = field_num(p, &["lat", "latitude"]);
     let lon = field_num(p, &["lon", "lng", "longitude"]);
@@ -258,12 +307,18 @@ pub fn point_xy(p: &Value) -> Option<(f64, f64)> {
 }
 
 fn field_num(p: &Value, keys: &[&str]) -> Option<f64> {
-    keys.iter().find_map(|k| p.get(*k).and_then(|v| v.as_f64()))
+    keys.iter()
+        .find_map(|k| p.get(*k).and_then(serde_json::Value::as_f64))
 }
 
 /// 拉策略。
 ///
 /// body：`{"runMode":1,"ruleUpdateTime":0,"geoFenceUpdateTime":0,"selectUnid":<unid>,"operateType":0}`
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn fetch_policy_for(client: &Client, run_mode: i64) -> Result<PolicyInfo, Error> {
     let select_unid = client
         .credentials()
@@ -297,6 +352,7 @@ pub fn fetch_policy_for(client: &Client, run_mode: i64) -> Result<PolicyInfo, Er
 /// （env `PACE_DUMP_POLICY`）=<目录> 才写。策略响应里有考生身份相关字段，
 /// 不该无声无息地堆进 `$HOME`；也正因为默认关闭，跑测试不可能往真实
 /// `$HOME` 里多写一个文件。
+#[must_use]
 pub fn dump_dir() -> Option<std::path::PathBuf> {
     // 原文直用（不 trim）：与旧 `var_os` 语义一致
     let cfg = crate::config::global();
@@ -334,6 +390,7 @@ fn dump_policy_in(dir: Option<&std::path::Path>, run_mode: i64, v: &Value) {
 /// 这里给一份保守默认值：minDistance 用服务端最常见的 1500，validTime
 /// 取户外跑实测的 06:00~21:30 窗口长度。`must_points` 留空，因为点位
 /// 走的是独立的 `/api/points` 接口，不依赖策略。
+#[must_use]
 pub fn fallback_policy() -> PolicyInfo {
     PolicyInfo {
         timestamp: crate::crypto::envelope::now_ms(),
@@ -346,7 +403,8 @@ pub fn fallback_policy() -> PolicyInfo {
         step_range: Some((60, 250)),
         min_run_time: 0,
         daily_cap_m: 0,
-        freeze_run_time: 0,
+        // 兜底不代表服务端说过「没冻结」——查不到就是未知。
+        freeze_run_time: None,
     }
 }
 
@@ -356,6 +414,7 @@ pub fn fallback_policy() -> PolicyInfo {
 /// （字段名就叫 random，不是笔误）。实测某校 `06:30:00 – 22:00:59`。
 /// 拿不到就返回 `None`，调用方按「不判断」处理——不能因为一个只读接口挂了
 /// 就让人跑不了步。
+#[must_use]
 pub fn valid_time_window(client: &Client) -> Option<(String, String)> {
     let raw = client
         .request(
@@ -377,6 +436,7 @@ pub fn valid_time_window(client: &Client) -> Option<(String, String)> {
 }
 
 /// 当前本地时间是否落在 `HH:MM:SS` 区间内（闭区间，跨零点不支持）。
+#[must_use]
 pub fn in_window(now_hms: &str, start: &str, end: &str) -> bool {
     now_hms >= start && now_hms <= end
 }
@@ -389,6 +449,11 @@ pub fn in_window(now_hms: &str, start: &str, end: &str) -> bool {
 ///
 /// 依据：Nyx4 探测报告 §四.1（「每月随机核验」= 支付宝信用分，接口
 /// `creditscore/v70390/popup`，返回 `{needPopup: bool}`）。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn monthly_verify_needed(client: &Client) -> Result<bool, Error> {
     let raw = client.request(
         "GET",
@@ -398,11 +463,16 @@ pub fn monthly_verify_needed(client: &Client) -> Result<bool, Error> {
     let v = expect_ok(&raw)?;
     Ok(v.get("data")
         .and_then(|d| d.get("needPopup"))
-        .and_then(|x| x.as_bool())
+        .and_then(serde_json::Value::as_bool)
         .unwrap_or(false))
 }
 
 /// 默认按校园跑拉策略。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn fetch_policy(client: &Client) -> Result<PolicyInfo, Error> {
     fetch_policy_for(client, 1)
 }
@@ -451,6 +521,48 @@ mod tests {
         // 全缺 = 未知（0），由调用方决定默认
         let none = json!({ "data": { "timestamp": 1, "runRuleModel": {} } });
         assert_eq!(parse_policy_response(&none).unwrap().daily_cap_m, 0);
+    }
+
+    #[test]
+    fn freeze_is_tri_state_and_normalizes_seconds() {
+        // 没下发 = None（未知），不是 0 —— #73 的「显示无冻结」就是这里折成了 0
+        let none = json!({ "data": { "timestamp": 1, "runRuleModel": {} } });
+        assert_eq!(parse_policy_response(&none).unwrap().freeze_run_time, None);
+
+        // 服务端明确给 0 = 不在冻结期
+        let zero = json!({ "data": { "timestamp": 1, "runRuleModel": { "freezeRunTime": 0 } } });
+        assert_eq!(
+            parse_policy_response(&zero).unwrap().freeze_run_time,
+            Some(0)
+        );
+
+        // 毫秒戳原样保留
+        let ms = json!({
+            "data": { "timestamp": 1, "runRuleModel": { "freezeRunTime": 1_796_000_000_000i64 } }
+        });
+        assert_eq!(
+            parse_policy_response(&ms).unwrap().freeze_run_time,
+            Some(1_796_000_000_000)
+        );
+
+        // 秒级戳归一成毫秒：不归一会永远小于「现在」，冻结被静默读成已结束
+        let secs = json!({
+            "data": { "timestamp": 1, "runRuleModel": { "freezeRunTime": 1_796_000_000i64 } }
+        });
+        assert_eq!(
+            parse_policy_response(&secs).unwrap().freeze_run_time,
+            Some(1_796_000_000_000)
+        );
+
+        // 顶层平铺也认
+        let top = json!({ "data": { "timestamp": 1, "freezeRunTime": 0 } });
+        assert_eq!(
+            parse_policy_response(&top).unwrap().freeze_run_time,
+            Some(0)
+        );
+
+        // 兜底策略是「未知」，不是「没冻结」
+        assert_eq!(fallback_policy().freeze_run_time, None);
     }
 
     #[test]
@@ -615,9 +727,9 @@ mod tests {
         // 后面的配速检查根本不跑（这也是它一直「通过」的原因之一）。
         let pts: Vec<crate::track::TrackPoint> = (0..200)
             .map(|i| crate::track::TrackPoint {
-                lat: 31.2304 + i as f64 * 10.0 / 111_320.0,
+                lat: 31.2304 + f64::from(i) * 10.0 / 111_320.0,
                 lon: 101.4737,
-                time_ms: 1_790_000_000_000 + i as i64 * 4000,
+                time_ms: 1_790_000_000_000 + i64::from(i) * 4000,
             })
             .collect();
         // 2000m / 800s = 2.5 m/s = 6.67 分/km

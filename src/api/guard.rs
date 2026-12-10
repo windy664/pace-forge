@@ -1,4 +1,10 @@
+#![allow(
+    clippy::option_option,
+    reason = "三态（未设置 / 设置了空 / 设置了值）就是协议语义"
+)]
+
 //! 提交台账：预写日志 + 时间段去重。
+//! 本文件包含衍生自 `NekoSportsWorldTool`（CC BY-NC 4.0）的代码，见 `THIRD-PARTY.md`。
 //!
 //! 解决的问题只有一类，但后果很重：**提交请求发出去之后，结果未知**。
 //!
@@ -13,7 +19,7 @@
 //! 进程在中间崩了，下次启动读到的就是 `pending`——**保持未知，不自动重试**。
 //! 「查不到」不等于「没入账」，这条区别是整套逻辑的立足点。
 //!
-//! 台账按 uid 分文件，不同账号互不影响；同机多进程由 O_APPEND 的原子性兜底
+//! 台账按 uid 分文件，不同账号互不影响；同机多进程由 `O_APPEND` 的原子性兜底
 //! （每行一个独立事件，写一行是一次 `write`，不会互相截断）。
 
 use crate::error::{Error, ErrorKind};
@@ -67,6 +73,7 @@ pub struct Guard {
 
 impl Guard {
     /// 台账文件路径：`<data_dir>/submissions/<uid>.jsonl`。
+    #[must_use]
     pub fn path_for(data_dir: &Path, uid: &str) -> PathBuf {
         // uid 会进文件名，先滤掉路径分隔符和空白，避免 `../` 之类跑出目录。
         let safe: String = uid
@@ -88,6 +95,11 @@ impl Guard {
     }
 
     /// 读台账并回放成尝试列表。文件不存在 = 空台账，不是错误。
+    ///
+    /// # Errors
+    ///
+    /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+    /// 与本机 IO，调用方按类别决定提示与是否重试。
     pub fn open(data_dir: &Path, uid: &str) -> Result<Self, Error> {
         let path = Self::path_for(data_dir, uid);
         let mut attempts: Vec<Attempt> = Vec::new();
@@ -178,11 +190,13 @@ impl Guard {
     }
 
     /// 是否还有结果未知的提交。
+    #[must_use]
     pub fn has_pending(&self) -> bool {
         self.attempts.iter().any(|a| a.outcome.is_none())
     }
 
     /// 结果未知的那次尝试（用于在提示里说清是哪个时间段）。
+    #[must_use]
     pub fn pending_range(&self) -> Option<(i64, i64)> {
         self.attempts
             .iter()
@@ -196,6 +210,7 @@ impl Guard {
     /// 时间重叠的记录，物理上不可能（一个人不能在同一段时间里跑两次）。
     /// 不同时间段的新提交跟它没有关系，拦下来只会把人卡死——上次 pending
     /// 是昨天的，今天照样该能跑。
+    #[must_use]
     pub fn pending_overlapping(&self, start_ms: i64, stop_ms: i64) -> Option<(i64, i64)> {
         // 半开区间重叠：起点落在对方内部，或终点落在对方内部，或完整包住。
         let overlap = |a: &Attempt| start_ms < a.stop_ms && stop_ms > a.start_ms;
@@ -207,6 +222,11 @@ impl Guard {
     }
 
     /// 提交前检查：本轮能不能发。
+    ///
+    /// # Errors
+    ///
+    /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+    /// 与本机 IO，调用方按类别决定提示与是否重试。
     pub fn check(&self, start_ms: i64, stop_ms: i64) -> Result<(), Error> {
         if start_ms <= 0 || stop_ms <= start_ms {
             return Err(ErrorKind::client("提交时间范围无效".into()));
@@ -238,6 +258,11 @@ impl Guard {
     }
 
     /// 请求发出**之前**调用：写 pending 并做检查。
+    ///
+    /// # Errors
+    ///
+    /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+    /// 与本机 IO，调用方按类别决定提示与是否重试。
     pub fn begin(&mut self, uuid: &str, start_ms: i64, stop_ms: i64) -> Result<(), Error> {
         self.check(start_ms, stop_ms)?;
         self.append(Event::Pending {
@@ -248,6 +273,11 @@ impl Guard {
     }
 
     /// 拿到 rrid 之后调用。
+    ///
+    /// # Errors
+    ///
+    /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+    /// 与本机 IO，调用方按类别决定提示与是否重试。
     pub fn accepted(&mut self, uuid: &str, rrid: i64) -> Result<(), Error> {
         self.append(Event::Accepted {
             uuid: uuid.to_string(),
@@ -258,6 +288,11 @@ impl Guard {
     /// **明确**被拒（有错误码、能确定没入账）时调用。
     ///
     /// 只在这种情况下用：超时、连接断开、响应看不懂，都算「未知」，不写。
+    ///
+    /// # Errors
+    ///
+    /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+    /// 与本机 IO，调用方按类别决定提示与是否重试。
     pub fn rejected(&mut self, uuid: &str) -> Result<(), Error> {
         self.append(Event::Rejected {
             uuid: uuid.to_string(),

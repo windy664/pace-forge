@@ -1,0 +1,14 @@
+{
+  "name": "pace-forge-web",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Console frontend build (bun + vite). Sources live in ../src/web/frontend; built assets are committed under dist/ and embedded into the Rust binary.",
+  "scripts": {
+    "build": "vite build",
+    "check": "node --check ../src/web/frontend/js/core.js && node --check ../src/web/frontend/js/generate.js && node --check ../src/web/frontend/js/map.js && node --check ../src/web/frontend/js/draw.js && node --check ../src/web/frontend/js/records.js && node --check ../src/web/frontend/js/boot.js"
+  },
+  "devDependencies": {
+    "vite": "^7.0.0"
+  }
+}

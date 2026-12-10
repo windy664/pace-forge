@@ -1,19 +1,22 @@
 [workspace]
-members = ["crates/pace-forge-config"]
+members = ["crates/pace-forge-config", "crates/pace-forge-protocol"]
 
 # Lint baseline for the whole workspace (#58). Anything not listed here keeps
 # the default setting. `missing_docs` is on (every public item says what it is
-# for). The pedantic set is deliberately not enabled yet: CI runs clippy with
-# `-D warnings` and enabling it means cleaning up the rest in the same change.
+# for). The pedantic set is on: CI runs clippy with `-D warnings`, so every
+# finding below is either fixed or documented with a `#[expect(..., reason = ...)]`.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unsafe_op_in_unsafe_fn = "deny"
 # Every public item says what it is for; this is what makes AI-written code reviewable.
 missing_docs = "deny"
 
-# Suppressions must stay observable: `expect` complains once its reason goes stale.
+# Suppressions must stay observable. File-level attributes use `allow` with a
+# mandatory `reason` (enforced by `allow_attributes_without_reason`): the same
+# file is compiled twice (lib and test targets) and an `expect` that fires in
+# only one of them reports `unfulfilled_lint_expectations` for the other.
 [workspace.lints.clippy]
-allow_attributes = "deny"
+pedantic = { level = "warn", priority = -1 }
 multiple_unsafe_ops_per_block = "deny"
 undocumented_unsafe_blocks = "deny"
 # Panicking in production code is a defect: the CLI has no catch_unwind net,
@@ -33,7 +36,7 @@ toml = "1.1.4"
 
 [package]
 name = "pace-forge"
-version = "0.1.11"
+version = "0.1.16"
 edition = "2024"
 # 依赖链把 icu_* 钉在 1.88（idna → url → ureq），低于这个版本直接编译不过。
 rust-version = "1.88"
@@ -48,7 +51,6 @@ crate-type = ["rlib"]
 [features]
 default = ["cli"]
 cli = []
-gui = ["dep:eframe", "dep:egui"]
 
 [[bin]]
 name = "pace-forge"
@@ -56,6 +58,7 @@ name = "pace-forge"
 [dependencies]
 # --- 配置层 ---
 pace-forge-config = { path = "crates/pace-forge-config" }
+pace-forge-protocol = { path = "crates/pace-forge-protocol" }
 # --- 错误层 ---
 thiserror = "2"
 # --- 协议层 ---
@@ -64,25 +67,25 @@ serde_json.workspace = true
 tiny_http = "0.12"
 ureq = { version = "2", default-features = false, features = ["json", "tls", "gzip", "native-certs"] }
 # 加密
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc", "block-padding"] }
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
 rsa = { version = "0.9", features = ["sha2"] }
 # md-5 / sha1 为协议强制（厂商报文签名/摘要口径），非安全用途；
 # 安全哈希走 sha2。审计时勿将这两个依赖误判为安全弱点。
-md-5 = "0.10"
+md-5 = "0.11"
 sha1 = "0.11"
 sha2 = "0.11"
 # 极验缺口识别（只编 PNG，避免拖入整套图片编解码）
 image = { version = "0.25", default-features = false, features = ["png"] }
 base64 = "0.22"
 # PACE_EXTRA_CA 追加信任根时，仍要带上公共 CA 根（ureq 默认就是这套）
-webpki-roots = "0.26"
+# 系统证书存储（Windows cert store / macOS / Linux ca-bundle）。根库取
+# webpki-roots ∪ 系统存储 ∪ PACE_EXTRA_CA 的并集，见 src/api/egress.rs（#76）。
+rustls-native-certs = "0.7"
+webpki-roots = "1.0"
 # OBS 明细要 gzip+base64
 flate2 = "1"
-rand = "0.9"
-# GUI（可选，默认不编译）
-eframe = { version = "0.29", optional = true }
-egui = { version = "0.29", optional = true }
+rand = "0.10"
 
 [profile.release]
 opt-level = "z"

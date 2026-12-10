@@ -1,3 +1,8 @@
+#![allow(
+    clippy::ref_option,
+    reason = "签名已经定型，改成 Option<&T> 会牵动全部调用方"
+)]
+
 //! 类型化错误(#62 第一步):`ErrorKind` 分类 + 中文 `Display`。
 //!
 //! 动机(#62):163 处 `Result<_, String>` 让错误只能以中文叙述字符串传播,
@@ -59,18 +64,22 @@ fn protocol_display(code: &Option<i64>, m: &str) -> String {
 
 impl ErrorKind {
     /// Vendor response that is missing or malformed, with no code to attach.
+    #[must_use]
     pub fn protocol(msg: String) -> Self {
         Self::Protocol { code: None, msg }
     }
     /// Local validation or environment failure.
+    #[must_use]
     pub fn client(msg: String) -> Self {
         Self::Client(msg)
     }
     /// Transport failure: connect, timeout, DNS, non-2xx from object storage.
+    #[must_use]
     pub fn network(msg: String) -> Self {
         Self::Network(msg)
     }
     /// Fence or checkpoint geometry that cannot be satisfied.
+    #[must_use]
     pub fn fence(msg: String) -> Self {
         Self::Fence(msg)
     }
@@ -79,8 +88,9 @@ impl ErrorKind {
     /// 已知码(依据 submit.rs 的说明表、issue 记录与真机实测):
     /// - `10121` 此账号已在其他设备登录(单设备登录限制,锁 1 小时)→ Auth
     /// - `10175` 手机号或密码错误(真机实测)→ Auth
-    /// - `10603` 限流 → RateLimit
+    /// - `10603` 限流 → `RateLimit`
     /// - `11016` 不在有效时段 / `10003` 签名错误等 → Protocol
+    #[must_use]
     pub fn classify_vendor(code: i64, msg: &str) -> ErrorKind {
         match code {
             10121 | 10175 => ErrorKind::Auth(msg.into()),
@@ -97,6 +107,7 @@ impl ErrorKind {
     /// Auth → 401;RateLimit → 429;Protocol/Network/Json → 502(上游拒绝/
     /// 不可达/响应损坏);Fence → 400(请求参数几何不成立);Client/Storage
     /// → 500(本地问题)。
+    #[must_use]
     pub fn http_status(&self) -> u16 {
         match self {
             Self::Auth(_) => 401,
@@ -108,6 +119,7 @@ impl ErrorKind {
     }
 
     /// 不带类别前缀的原始文案，给已经自带上下文的提示用（例如「第 5 条：…」）。
+    #[must_use]
     pub fn message(&self) -> String {
         match self {
             ErrorKind::Auth(m)
@@ -121,6 +133,7 @@ impl ErrorKind {
     }
 
     /// Web 响应体里的 `kind` 字段取值。脚本按这个字段分流,不再解析中文。
+    #[must_use]
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::Auth(_) => "auth",

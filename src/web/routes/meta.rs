@@ -1,3 +1,8 @@
+#![allow(
+    clippy::needless_pass_by_value,
+    reason = "参数按值收是接口约定（axum 提取器 / marker 语义），改引用会引入不必要的生命周期"
+)]
+
 //! 起跑时段、学期进度、出口设置、设备机型与网络自检。
 
 use crate::error::Error;
@@ -12,12 +17,12 @@ use serde_json::{Value, json};
 pub(crate) fn handle_starttimes(request: tiny_http::Request) -> Result<(), Error> {
     use crate::api::start_time as st;
 
-    let q = request.url().split_once('?').map(|x| x.1).unwrap_or("");
+    let q = request.url().split_once('?').map_or("", |x| x.1);
     let get = |k: &str| -> Option<String> {
         q.split('&').find_map(|kv| {
             let (a, b) = kv.split_once('=')?;
             if a == k {
-                Some(b.replace("%3A", ":").replace("%20", " ").to_string())
+                Some(b.replace("%3A", ":").replace("%20", " ").clone())
             } else {
                 None
             }
@@ -43,7 +48,7 @@ pub(crate) fn handle_starttimes(request: tiny_http::Request) -> Result<(), Error
             st::ago(now, mins, dur_s)
         }
         "rand" => {
-            use rand::Rng;
+            use rand::RngExt;
             let r: f64 = rand::rng().random();
             st::random_in_day(now, days, dur_s, r)
         }
@@ -157,8 +162,7 @@ pub(crate) fn handle_semester(request: tiny_http::Request, state: Shared) -> Res
         Ok(g) => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| crate::number::u128_to_i64_saturating(d.as_millis()))
-                .unwrap_or(0);
+                .map_or(0, |d| crate::number::u128_to_i64_saturating(d.as_millis()));
             out.insert(
                 "goal".into(),
                 json!({
@@ -309,7 +313,7 @@ pub(crate) fn handle_device_put(
     let dev = DeviceForm::parse(body);
     let model = dev.model();
     if let Some(m) = model
-        && (m.len() > 64 || m.chars().any(|c| c.is_control()))
+        && (m.len() > 64 || m.chars().any(char::is_control))
     {
         return json_err(request, "机型 code 不合法（最长 64，不能含控制字符）");
     }

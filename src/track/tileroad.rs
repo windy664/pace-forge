@@ -1,3 +1,41 @@
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "浮点取整与窄化发生在坐标、像素和桶下标上，输入已由 1e4 级尺寸与 ±180° 坐标界定"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "i64/usize 互转只发生在时间戳与下标，值域小于 2^31"
+)]
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "先转无符号的都是长度、计数与时间差，负数在此前已过滤"
+)]
+#![allow(
+    clippy::doc_markdown,
+    reason = "文档里这些是专有名词和路径，加反引号会把正文切碎"
+)]
+#![allow(clippy::ignore_without_reason, reason = "该测试需要真实数据，默认不跑")]
+#![allow(
+    clippy::manual_let_else,
+    reason = "这里提前 return 的语义比 let-else 更直白"
+)]
+#![allow(
+    clippy::many_single_char_names,
+    reason = "这里就是数学公式，单字母是行内记号"
+)]
+#![allow(
+    clippy::missing_errors_doc,
+    reason = "这个入口的错误类别已在返回值与调用方注释里说明"
+)]
+#![allow(
+    clippy::too_many_lines,
+    reason = "这些是平铺的数据表、注册表或测试夹具，按行数切开反而看不出全貌"
+)]
+
 //! 瓦片路网：拿高德瓦片截图当路网（OSM 没有数据时的第二级来源）。
 //!
 //! 国内校园在 OSM 上基本是空白（实测某校整个 bbox 只有 15 个 way、76 个
@@ -54,8 +92,7 @@ static TILE_DOWN_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 fn tile_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn tile_cooling_at(now_ms: u64, down_at_ms: u64) -> bool {
@@ -89,12 +126,12 @@ impl Mask {
     fn bd_to_pixel(&self, lat: f64, lng: f64) -> Option<(f64, f64)> {
         let (glat, glng) = crate::api::coord::bd09_to_gcj02(lat, lng);
         // GCJ 经纬度 → 瓦片浮点索引 → 拼接图内像素（pixel_to_gcj 的逆）
-        let n = (1u32 << ZOOM) as f64;
+        let n = f64::from(1u32 << ZOOM);
         let tx = (glng + 180.0) / 360.0 * n;
         let rad = glat.to_radians();
         let ty = (1.0 - (rad.tan() + 1.0 / rad.cos()).ln() / std::f64::consts::PI) / 2.0 * n;
-        let x = (tx - self.geo.tx0 as f64) * 256.0 - 0.5;
-        let y = (ty - self.geo.ty0 as f64) * 256.0 - 0.5;
+        let x = (tx - f64::from(self.geo.tx0)) * 256.0 - 0.5;
+        let y = (ty - f64::from(self.geo.ty0)) * 256.0 - 0.5;
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
@@ -131,7 +168,7 @@ impl Mask {
         const N: i32 = 8;
         let mut bad = 0;
         for k in 0..=N {
-            let t = k as f64 / N as f64;
+            let t = f64::from(k) / f64::from(N);
             let p = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
             if !self.near_road(p.0, p.1, 4) {
                 bad += 1;
@@ -141,9 +178,9 @@ impl Mask {
     }
 
     fn pixel_to_gcj(&self, x: f64, y: f64) -> (f64, f64) {
-        let n = (1u32 << ZOOM) as f64;
-        let tx = self.geo.tx0 as f64 + (x + 0.5) / 256.0;
-        let ty = self.geo.ty0 as f64 + (y + 0.5) / 256.0;
+        let n = f64::from(1u32 << ZOOM);
+        let tx = f64::from(self.geo.tx0) + (x + 0.5) / 256.0;
+        let ty = f64::from(self.geo.ty0) + (y + 0.5) / 256.0;
         let lng = tx / n * 360.0 - 180.0;
         let lat = (std::f64::consts::PI * (1.0 - 2.0 * ty / n))
             .sinh()
@@ -224,15 +261,14 @@ fn fetch_tile_in(base: &std::path::Path, x: i32, y: i32) -> Result<image::RgbIma
                 Err(e) => last = format!("{url} 请求失败: {e}"),
             }
         }
-        let b = match got {
-            Some(b) => b,
-            None => {
-                // 四个域名全挂：记冷却，后面的瓦片直接快速失败，不再逐张等。
-                TILE_DOWN_AT_MS.store(tile_now_ms(), std::sync::atomic::Ordering::Relaxed);
-                return Err(ErrorKind::network(format!(
-                    "瓦片 {x}/{y} 拉取失败（{last}）"
-                )));
-            }
+        let b = if let Some(b) = got {
+            b
+        } else {
+            // 四个域名全挂：记冷却，后面的瓦片直接快速失败，不再逐张等。
+            TILE_DOWN_AT_MS.store(tile_now_ms(), std::sync::atomic::Ordering::Relaxed);
+            return Err(ErrorKind::network(format!(
+                "瓦片 {x}/{y} 拉取失败（{last}）"
+            )));
         };
         // 目录不存在时由 write_file_private 建出来（首次运行）
         let _ = crate::api::session::write_file_private(&path, &b);
@@ -260,7 +296,7 @@ fn read_all(mut r: impl std::io::Read) -> std::io::Result<Vec<u8>> {
 
 /// 经纬度 → 瓦片坐标（Web Mercator，浮点）。
 fn lnglat_to_tile(lat: f64, lng: f64) -> (f64, f64) {
-    let n = (1u32 << ZOOM) as f64;
+    let n = f64::from(1u32 << ZOOM);
     let x = (lng + 180.0) / 360.0 * n;
     let r = lat.to_radians();
     let y = (1.0 - (r.tan() + 1.0 / r.cos()).ln() / std::f64::consts::PI) / 2.0 * n;
@@ -605,6 +641,11 @@ fn trace_lines(bits: &[bool], w: usize, h: usize) -> Vec<Vec<(usize, usize)>> {
 ///
 /// `bbox` 是 `(min_lat, min_lon, max_lat, max_lon)`，**BD-09**——调用方
 /// 传的是围栏范围，跟服务端数据同一套坐标系。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn fetch_roadnet(bbox: (f64, f64, f64, f64)) -> Result<RoadNet, Error> {
     let (min_lat, min_lon, max_lat, max_lon) = bbox;
     if !(min_lat < max_lat && min_lon < max_lon) {
@@ -843,6 +884,11 @@ fn merge_segments(mut segs: Vec<RoadSegment>, tol_m: f64) -> Vec<RoadSegment> {
 ///
 /// 里程不足 `want_m` 时不硬凑——`totalDis` 报的是实测值，服务端按实测校验，
 /// 差一点没关系。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn route_through(
     g: &RoadGraph,
     must: &[(f64, f64)],
@@ -860,6 +906,11 @@ pub fn route_through(
 pub const ZONE_BAN_RADIUS_M: f64 = 12.0;
 
 /// 按顺序经过 `must` 各点走出约 `want_m` 米；`fix_end` 为真时不做末尾折返。
+///
+/// # Panics
+///
+/// 只在内部不变量被破坏时 panic（下标依赖调用方已校验的长度）；
+/// 通过公开入口的正常输入不会走到。
 pub fn route_through_ex(
     g: &RoadGraph,
     must: &[(f64, f64)],
@@ -1002,9 +1053,7 @@ pub fn route_through_ex(
             }
             // 选最接近剩余里程的。这里不设偏差上限——路网就这么大，
             // 挑不到正好合适的就让总长略超/略短，交给最后的折返补。
-            let closer = pick
-                .map(|(bd, _)| (d - need).abs() < (bd - need).abs())
-                .unwrap_or(true);
+            let closer = pick.is_none_or(|(bd, _)| (d - need).abs() < (bd - need).abs());
             if closer {
                 pick = Some((d, m));
             }
@@ -1174,6 +1223,7 @@ fn astar_penalized(
 ///
 /// 幅度都压在路宽以内（合计 6~7m），偏移太多就会跑到路外面去。
 /// 打卡点由下游的 `resample_with_checkpoints` 再钉一次。
+#[must_use]
 pub fn soften(points: &[(f64, f64)], passes: usize, amp_m: f64, seed: u64) -> Vec<(f64, f64)> {
     if points.len() < 4 {
         return points.to_vec();
@@ -1225,6 +1275,7 @@ fn node_key(p: (f64, f64)) -> (i64, i64) {
 }
 
 /// 把路网的线段焊成图：端点相距不超过 `hop_m` 就连边。
+#[must_use]
 pub fn build_graph(net: &RoadNet, hop_m: f64) -> RoadGraph {
     use std::collections::HashMap;
     let mut nodes: Vec<(f64, f64)> = Vec::new();
@@ -1371,6 +1422,11 @@ impl RoadGraph {
 ///
 /// 每一段边只走一次；走到死胡同时回溯一步另找出口，实在没路才复用走过的
 /// 边（总比原地停下好）。这样产出的轨迹全程贴着真实道路，不会跨空地跳。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn walk_graph(
     g: &mut RoadGraph,
     start_hint: (f64, f64),
@@ -1448,7 +1504,7 @@ pub fn walk_graph(
                 };
                 let jitter = (next_rand() % 1000) as f64 / 1000.0;
                 let score = base + penalty + jitter * 0.5;
-                if best.map(|b| score < b.2).unwrap_or(true) {
+                if best.is_none_or(|b| score < b.2) {
                     best = Some((nb, w, score));
                 }
             }
@@ -1457,42 +1513,38 @@ pub fn walk_graph(
                 let e = g.adj[cur]
                     .iter()
                     .find(|(n, _, _)| *n == nb)
-                    .map(|(_, _, e)| *e)
-                    .unwrap_or(0);
+                    .map_or(0, |(_, _, e)| *e);
                 chosen = Some((nb, w, e));
                 break;
             }
         }
 
-        match chosen {
-            Some((nb, w, e)) => {
-                g.edge_used[e] = true;
-                came_edge = Some(e);
-                cur = nb;
-                path.push(cur);
-                total += w;
-                mark_passed(g.nodes[cur], &mut pending);
-            }
-            None => {
-                // 走到尽头：原路退回去，这一段**照样计入里程**。
-                //
-                // 真人跑到死胡同就是折返跑回来，轨迹上确实有这段路。早先
-                // 是 pop 掉再扣里程，等于假装没走过——路径里不留痕迹，长度
-                // 又对不上。
-                if path.len() >= 2 {
-                    let prev = path[path.len() - 2];
-                    for &(nb, _, e) in &g.adj[cur] {
-                        if nb == prev {
-                            g.edge_used[e] = false;
-                        }
+        if let Some((nb, w, e)) = chosen {
+            g.edge_used[e] = true;
+            came_edge = Some(e);
+            cur = nb;
+            path.push(cur);
+            total += w;
+            mark_passed(g.nodes[cur], &mut pending);
+        } else {
+            // 走到尽头：原路退回去，这一段**照样计入里程**。
+            //
+            // 真人跑到死胡同就是折返跑回来，轨迹上确实有这段路。早先
+            // 是 pop 掉再扣里程，等于假装没走过——路径里不留痕迹，长度
+            // 又对不上。
+            if path.len() >= 2 {
+                let prev = path[path.len() - 2];
+                for &(nb, _, e) in &g.adj[cur] {
+                    if nb == prev {
+                        g.edge_used[e] = false;
                     }
-                    cur = prev;
-                    path.push(cur);
-                    total += crate::track::geo::distance(g.nodes[prev], g.nodes[cur]);
-                    came_edge = None;
                 }
-                stall += 1;
+                cur = prev;
+                path.push(cur);
+                total += crate::track::geo::distance(g.nodes[prev], g.nodes[cur]);
+                came_edge = None;
             }
+            stall += 1;
         }
     }
 
@@ -1595,7 +1647,7 @@ mod tests {
         // 已知点：天安门 GCJ-02
         let (lat, lng) = (39.9087, 116.3975);
         let (tx, ty) = lnglat_to_tile(lat, lng);
-        let n = (1u32 << ZOOM) as f64;
+        let n = f64::from(1u32 << ZOOM);
         let back_lng = tx / n * 360.0 - 180.0;
         let back_lat = (std::f64::consts::PI * (1.0 - 2.0 * ty / n))
             .sinh()
@@ -1672,11 +1724,11 @@ mod tests {
     #[ignore]
     fn live_closing_leg_not_backtracking() {
         let must = vec![
-            (47.385626, 103.955836),
-            (47.385718, 103.956956),
-            (47.386375, 103.958661),
-            (47.386792, 103.959479),
-            (47.387745, 103.959490),
+            (47.385_626, 103.955_836),
+            (47.385_718, 103.956_956),
+            (47.386_375, 103.958_661),
+            (47.386_792, 103.959_479),
+            (47.387_745, 103.959_490),
         ];
         let net = fetch_roadnet((47.379, 103.950, 47.390, 103.964)).expect("瓦片路网");
         let g = build_graph(&net, 25.0);
@@ -1709,10 +1761,10 @@ mod tests {
         println!("[closing] 首次经过 {idx:?}");
         assert!(idx.windows(2).all(|w| w[0] < w[1]), "点位顺序错乱：{idx:?}");
 
-        let s = 10.0 / 111320.0;
+        let s = 10.0 / 111_320.0;
         let mut hit = std::collections::HashMap::new();
         for p in &pts {
-            let so = 10.0 / (111320.0 * p.0.to_radians().cos());
+            let so = 10.0 / (111_320.0 * p.0.to_radians().cos());
             let k = ((p.0 / s).round() as i64, (p.1 / so).round() as i64);
             *hit.entry(k).or_insert(0) += 1;
         }
@@ -1744,11 +1796,11 @@ mod tests {
 
         // 服务端真实下发的 5 个打卡点（BD-09）
         let cps = [
-            (47.385626, 103.955836),
-            (47.385718, 103.956956),
-            (47.386375, 103.958661),
-            (47.386792, 103.959479),
-            (47.387745, 103.959490),
+            (47.385_626, 103.955_836),
+            (47.385_718, 103.956_956),
+            (47.386_375, 103.958_661),
+            (47.386_792, 103.959_479),
+            (47.387_745, 103.959_490),
         ];
 
         // 每个点都得离路网够近，否则图上根本走不到
@@ -1768,7 +1820,7 @@ mod tests {
 
         let mut g = build_graph(&net, 25.0);
         println!("图：{} 节点 / {} 边", g.nodes.len(), g.edge_used.len());
-        let path = walk_graph(&mut g, cps[0], &cps, 2000.0, 20261112).expect("图游走失败");
+        let path = walk_graph(&mut g, cps[0], &cps, 2000.0, 20_261_112).expect("图游走失败");
         let len: f64 = path
             .windows(2)
             .map(|w| crate::track::geo::distance(w[0], w[1]))
@@ -1802,11 +1854,11 @@ mod tests {
         let bbox = (47.3796, 103.9514, 47.3888, 103.9631);
         let net = fetch_roadnet(bbox).expect("拉取失败");
         let cps = [
-            (47.385626, 103.955836),
-            (47.385718, 103.956956),
-            (47.386375, 103.958661),
-            (47.386792, 103.959479),
-            (47.387745, 103.959490),
+            (47.385_626, 103.955_836),
+            (47.385_718, 103.956_956),
+            (47.386_375, 103.958_661),
+            (47.386_792, 103.959_479),
+            (47.387_745, 103.959_490),
         ];
         let g = build_graph(&net, 25.0);
         let raw = route_through(&g, &cps, 2000.0).expect("连点失败");
@@ -1815,7 +1867,7 @@ mod tests {
             let mut t: Vec<f64> = Vec::new();
             for i in 1..pts.len() - 1 {
                 let b = |a: (f64, f64), c: (f64, f64)| {
-                    let ml = 111320.0;
+                    let ml = 111_320.0;
                     let mlng = ml * a.0.to_radians().cos();
                     ((c.0 - a.0) * ml).atan2((c.1 - a.1) * mlng).to_degrees()
                 };
@@ -1845,7 +1897,7 @@ mod tests {
             );
         };
         stat("原始骨架 ", &raw);
-        let soft = soften(&raw, 3, 1.2, 20261112);
+        let soft = soften(&raw, 3, 1.2, 20_261_112);
         stat("磨圆+摆动", &soft);
 
         // 打卡点必须还在附近

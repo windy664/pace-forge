@@ -1,3 +1,24 @@
+#![allow(
+    clippy::assert_is_empty,
+    reason = "断言统一写成 assert_eq! 形态，与相邻的长度断言保持一致"
+)]
+#![allow(
+    clippy::assigning_clones,
+    reason = "克隆赋值是两段所有权独立的路径，改成 clone_from 会改变借用关系"
+)]
+#![allow(
+    clippy::doc_markdown,
+    reason = "文档里这些是专有名词和路径，加反引号会把正文切碎"
+)]
+#![allow(
+    clippy::needless_pass_by_value,
+    reason = "参数按值收是接口约定（axum 提取器 / marker 语义），改引用会引入不必要的生命周期"
+)]
+#![allow(
+    clippy::similar_names,
+    reason = "几何公式里 lat/lng/x/y 是通用记号，改名反而看不清式子"
+)]
+
 //! 控制台进程态：账号簿、每个账号的 `Client`、会话归属与设备作用域。
 
 use crate::api::client::{Client, DeviceProfile};
@@ -91,8 +112,7 @@ impl State {
     /// 当前账号是否可发请求。
     pub(super) fn logged_in(&self) -> bool {
         self.current_account()
-            .map(|a| a.logged_in())
-            .unwrap_or(false)
+            .is_some_and(super::super::api::accounts::Account::logged_in)
     }
 
     /// 当前账号的 Client。
@@ -188,6 +208,10 @@ impl State {
 
 pub(super) fn restore_account_book(dir: &Path) -> accounts::Book {
     let mut book = accounts::load_in_dir(dir);
+    // 读时迁移：旧 v1 密文升级成 v2（随机 salt+IV），有升级才落盘一次。
+    if accounts::upgrade_legacy_passwords(&mut book) > 0 {
+        let _ = accounts::save_in_dir(dir, &book);
+    }
     let cached = session::load_session_below(dir);
     if !cached.is_valid() {
         return book;
@@ -267,7 +291,7 @@ pub(super) fn make_client(uid: &str, token: &str, unid: &str) -> Client {
     c
 }
 
-/// 设备作用域：一个账号有且只有一套 device_id。
+/// 设备作用域：一个账号有且只有一套 `device_id`。
 ///
 /// 账号库里 id 是 uid、username 是手机号。登录前后拿到的标识不同，但必须
 /// 映射到同一个作用域，否则就是「换手机登录」。

@@ -1,2 +1,7 @@
-.githooks/** text eol=lf
-tests/golden/** text eol=lf
+# 构建产物与 vendor 字节不受换行转换影响（Windows 检出保持 LF/原字节）
+web/dist/** -text
+src/web/frontend/vendor/** -text
+src/web/frontend/js/*.js text eol=lf
+src/web/frontend/index.html text eol=lf
+src/web/frontend/console.css text eol=lf
+web/vite.config.js text eol=lf

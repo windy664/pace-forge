@@ -183,7 +183,7 @@ fn invalid_env_is_an_error_not_a_fallback() {
 fn empty_env_value_counts_as_unset() {
     // 空串 = 未设（与旧 `filter(|v| !v.is_empty())` 一致）
     let cfg = load_from(None, &|name| {
-        (name == "PACE_EGRESS_PROXY").then(|| "".to_string())
+        (name == "PACE_EGRESS_PROXY").then(String::new)
     })
     .unwrap();
     assert_eq!(cfg.network.egress_proxy, "");
@@ -442,7 +442,7 @@ fn toml_array_values_are_rejected() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// run_area_id 的合法值只有 -1/minus1；结构体字段必须是 Some(-1)。
+/// `run_area_id` 的合法值只有 -1/minus1；结构体字段必须是 Some(-1)。
 #[test]
 fn run_area_id_default_is_none() {
     let cfg = load_from(None, &|_| None).unwrap();
@@ -491,9 +491,19 @@ fn explicit_missing_path_is_an_error() {
     assert!(load_from(Some("/nonexistent/pace-cfg.toml"), &|_| None).is_err());
 }
 
+/// 每个测试独占的目录后缀。
+///
+/// 只用「进程号 + 当前微秒」不够：测试并行跑，两个线程在同一微秒取时间就会
+/// 拿到同一个目录名，然后互相覆盖对方写的 `config.toml`。CI 上因此红过一次
+/// （`toml_values_reach_fields_with_toml_source` 读到了别的测试写的文件，时区
+/// 断言拿到默认的 28800）。加一个自增序号，保证同进程内必不重复。
 fn micros() -> u128 {
-    std::time::SystemTime::now()
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = u128::from(SEQ.fetch_add(1, Ordering::Relaxed));
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_micros());
+    // 左移 20 位给序号留位置；微秒量级下不冲突，也不溢出 u128。
+    (now << 20) | seq
 }

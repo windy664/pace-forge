@@ -13,12 +13,17 @@ static FALLBACK: OnceLock<Arc<Config>> = OnceLock::new();
 /// 装入进程级快照。入口点（CLI `main` / 未来其他入口）在解析完参数后调用
 /// 一次；之后配置只读。重复调用会替换快照，正常运行不会发生。
 pub fn store(cfg: Config) {
-    *CURRENT.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(cfg));
+    *CURRENT
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(cfg));
 }
 
 /// 当前配置。未 [`store`] 时返回内置默认——库函数在任何入口下都不该 panic。
 pub fn global() -> Arc<Config> {
-    let cur = CURRENT.read().unwrap_or_else(|p| p.into_inner()).clone();
+    let cur = CURRENT
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     cur.unwrap_or_else(|| FALLBACK.get_or_init(|| Arc::new(Config::default())).clone())
 }
 
@@ -36,10 +41,12 @@ impl Guard {
     ///
     /// 只给测试和「临时切换」用：持有期间其它线程读到的就是 `cfg`。
     pub fn replace(cfg: Config) -> Guard {
-        let lock = GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let lock = GUARD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev = CURRENT
             .write()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .replace(Arc::new(cfg));
         Guard { prev, _lock: lock }
     }
@@ -47,7 +54,9 @@ impl Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        *CURRENT.write().unwrap_or_else(|p| p.into_inner()) = self.prev.take();
+        *CURRENT
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.prev.take();
     }
 }
 
@@ -55,6 +64,7 @@ impl Drop for Guard {
 /// [`Config::key_values`](Config::key_values)（口令打码），来源看
 /// [`Config::sources`](Config::sources)。完整键参考在 `config.example.toml`，
 /// 不放 CLI 命令。
+#[must_use]
 pub fn non_default_line() -> Option<String> {
     let cfg = global();
     let kv = cfg.key_values();

@@ -1,9 +1,22 @@
-//! 机型 → SoC 表（关 issue #18）。
+#![allow(
+    clippy::doc_markdown,
+    reason = "文档里这些是专有名词和路径，加反引号会把正文切碎"
+)]
+#![allow(
+    clippy::format_push_string,
+    reason = "逐段拼接是为了与真机报文逐字节对齐，换行和分隔由后续片段决定"
+)]
+#![allow(
+    clippy::redundant_closure_for_method_calls,
+    reason = "闭包写法与相邻的 map 链一致，换成方法引用会让类型推断更绕"
+)]
+
+//! 机型 → `SoC` 表（关 issue #18）。
 //!
 //! 背景：`cpuModel` 原来一直发 `arm64-v8a`（ABI），真机这里是 `SM8550`
 //! 这类芯片代号。表分两层：
 //!
-//! - `platforms`：芯片平台代号（`ro.board.platform`）→ SoC 型号；
+//! - `platforms`：芯片平台代号（`ro.board.platform`）→ `SoC` 型号；
 //! - `models`：机型 code → 平台代号。`src` 只用来记来源、方便复核，**可以留空**；
 //!   留空的条目照样参与查表（`devices` 里会标「未标出处」）。
 //!
@@ -17,12 +30,12 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-/// 编译进二进制的人工表（平台 + 带出处的机型 SoC）。
+/// 编译进二进制的人工表（平台 + 带出处的机型 `SoC`）。
 const RAW: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data/devices.json"));
 
 /// 编译进二进制的官方目录（model code → codename / 营销名 / 品牌）。
 ///
-/// 它**只用来认设备，不用来推 SoC**：官方目录里没有芯片字段，硬从 codename
+/// 它**只用来认设备，不用来推 `SoC`**：官方目录里没有芯片字段，硬从 codename
 /// 猜平台就是编。作用有两个——校验手填的 model code 是否真实存在、
 /// 在 `devices` 里把 `2211133C` 显示成「Xiaomi 13 (fuxi)」。
 const CATALOG: &str = include_str!(concat!(
@@ -35,9 +48,9 @@ const CATALOG: &str = include_str!(concat!(
 pub const ABI_FALLBACK: &str = "arm64-v8a";
 
 #[derive(Debug, Clone)]
-/// 一个 SoC 平台。
+/// 一个 `SoC` 平台。
 pub struct Platform {
-    /// SoC 型号，真机 `cpuModel` 就是这一层（`SM8550`）
+    /// `SoC` 型号，真机 `cpuModel` 就是这一层（`SM8550`）
     pub soc: String,
     /// 商品名（`骁龙 8 Gen 2`），只用于打印
     pub name: String,
@@ -57,7 +70,7 @@ pub struct Model {
 }
 
 #[derive(Debug, Default)]
-/// 内置机型表：机型 → 平台 → SoC。
+/// 内置机型表：机型 → 平台 → `SoC`。
 pub struct Table {
     /// 平台代号 → 平台信息。
     pub platforms: BTreeMap<String, Platform>,
@@ -115,6 +128,7 @@ pub fn catalog() -> &'static BTreeMap<String, CatalogEntry> {
 /// 在官方目录里按关键词搜：model code 前缀优先，其次营销名/品牌包含。
 ///
 /// 返回 `(model_code, 条目)`，最多 `limit` 条。给 Web 的机型选择框用。
+#[must_use]
 pub fn search_catalog(q: &str, limit: usize) -> Vec<(String, CatalogEntry)> {
     let q = q.trim().to_lowercase();
     if q.is_empty() || limit == 0 {
@@ -139,6 +153,7 @@ pub fn search_catalog(q: &str, limit: usize) -> Vec<(String, CatalogEntry)> {
 }
 
 /// 品牌列表：`(品牌名原文, 机型数)`，按机型数降序、同名按字母序。
+#[must_use]
 pub fn brands() -> Vec<(String, usize)> {
     // 按小写合并：官方目录里 `Vivo` / `vivo` 是两个品牌名，同属一家，列表
     // 里出现两次会让人以为选错了。显示名取第一次出现的那种写法。
@@ -155,6 +170,7 @@ pub fn brands() -> Vec<(String, usize)> {
 
 /// 某个品牌下的机型：按营销名去重（国行/国际常是同一个名字多个 code），
 /// 返回 `(model code, 条目)`。
+#[must_use]
 pub fn models_of_brand(brand: &str, limit: usize) -> Vec<(String, CatalogEntry)> {
     let b = brand.trim().to_lowercase();
     let mut out: Vec<(String, CatalogEntry)> = Vec::new();
@@ -181,6 +197,7 @@ pub fn models_of_brand(brand: &str, limit: usize) -> Vec<(String, CatalogEntry)>
 }
 
 /// 平台下拉用的列表：`(平台代号, SoC, 商品名, 厂商)`。
+#[must_use]
 pub fn platforms() -> Vec<(String, String, String, String)> {
     table()
         .platforms
@@ -200,6 +217,7 @@ pub fn platforms() -> Vec<(String, String, String, String)> {
 ///
 /// 不做「热门」排序——没有可靠的机型销量数据，排出来就是编。按品牌 + code
 /// 稳定列举，用户看到的是「官方目录里确实存在的机型」。
+#[must_use]
 pub fn suggested(limit: usize) -> Vec<(String, CatalogEntry)> {
     const BRANDS: [&str; 4] = ["xiaomi", "redmi", "iqoo", "oneplus"];
     let mut out = Vec::new();
@@ -234,6 +252,7 @@ pub fn suggested(limit: usize) -> Vec<(String, CatalogEntry)> {
 }
 
 /// 按 model code 查官方目录。查不到就是「目录里没有这台」。
+#[must_use]
 pub fn catalog_lookup(model: &str) -> Option<&'static CatalogEntry> {
     catalog().get(model.trim())
 }
@@ -329,7 +348,9 @@ fn user_cache() -> &'static std::sync::Mutex<Option<BTreeMap<String, String>>> {
 /// 用户层映射（进程内缓存，写入后刷新）。
 fn user_models() -> BTreeMap<String, String> {
     let lock = user_cache();
-    let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if g.is_none() {
         *g = Some(load_user_models());
     }
@@ -337,6 +358,11 @@ fn user_models() -> BTreeMap<String, String> {
 }
 
 /// 记一条用户级映射并刷缓存。`platform` 必须在内置 `platforms` 里。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn set_user_model(model: &str, platform: &str) -> Result<(), Error> {
     let model = model.trim();
     let platform = platform.trim();
@@ -365,7 +391,9 @@ pub fn set_user_model(model: &str, platform: &str) -> Result<(), Error> {
     // 刷新缓存（与读取侧共用 user_cache()）
     {
         let lock = user_cache();
-        let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *g = Some(load_user_models());
     }
     Ok(())
@@ -377,10 +405,11 @@ pub fn table() -> &'static Table {
     T.get_or_init(|| parse_table(RAW))
 }
 
-/// 机型 code → SoC 型号。
+/// 机型 code → `SoC` 型号。
 ///
 /// 查找顺序：用户层（`device_models.json`）→ 内置 `models` 层。
 /// `src` 留空不影响结果：出处是给复核用的，不是准入门槛。
+#[must_use]
 pub fn soc_for_model(model: &str) -> Option<String> {
     let model = model.trim();
     if let Some(platform) = user_models().get(model)
@@ -390,19 +419,21 @@ pub fn soc_for_model(model: &str) -> Option<String> {
     }
     let t = table();
     let m = t.models.get(model)?;
-    t.platforms.get(&m.platform).map(|p| p.soc.to_string())
+    t.platforms.get(&m.platform).map(|p| p.soc.clone())
 }
 
-/// 平台代号 → SoC 型号（表里没有就是没有）。
+/// 平台代号 → `SoC` 型号（表里没有就是没有）。
+#[must_use]
 pub fn soc_for_platform(platform: &str) -> Option<&'static str> {
     table().platforms.get(platform).map(|p| p.soc.as_str())
 }
 
 /// 实际发出去的 `cpuModel`：
 ///
-/// 1. 配置 `device.model`（env `PACE_DEVICE_MODEL`）有值且能查到 → SoC 型号；
+/// 1. 配置 `device.model`（env `PACE_DEVICE_MODEL`）有值且能查到 → `SoC` 型号；
 /// 2. 查不到 → `arm64-v8a`，并在 stderr 说一句「未收录」（同一个值只报一次，
 ///    批量提交时不刷屏）。
+#[must_use]
 pub fn cpu_model() -> String {
     let cfg = crate::config::global();
     let model = cfg.device.model.trim();
@@ -411,14 +442,14 @@ pub fn cpu_model() -> String {
     }
     // 先按机型 code 查 models，查不到再按平台代号直接查——`device.model = "kalama"`
     // 这种「我只知道芯片」的用法也要能用，否则表里那层平台数据白摆着。
-    match soc_for_model(model).or_else(|| soc_for_platform(model).map(str::to_string)) {
-        Some(soc) => soc,
-        None => {
-            warn_once(&format!(
-                "PACE_DEVICE_MODEL={model} 未收录（models 层没有带出处的对应项），cpuModel 仍发 {ABI_FALLBACK}"
-            ));
-            ABI_FALLBACK.to_string()
-        }
+    if let Some(soc) = soc_for_model(model).or_else(|| soc_for_platform(model).map(str::to_string))
+    {
+        soc
+    } else {
+        warn_once(&format!(
+            "PACE_DEVICE_MODEL={model} 未收录（models 层没有带出处的对应项），cpuModel 仍发 {ABI_FALLBACK}"
+        ));
+        ABI_FALLBACK.to_string()
     }
 }
 
@@ -426,7 +457,9 @@ fn warn_once(msg: &str) {
     use std::sync::Mutex;
     static SEEN: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     let seen = SEEN.get_or_init(|| Mutex::new(Vec::new()));
-    let mut g = seen.lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if g.iter().any(|m| m == msg) {
         return;
     }
@@ -435,6 +468,7 @@ fn warn_once(msg: &str) {
 }
 
 /// `pace-forge devices` 的输出：表内容 + 覆盖率 + 补表方法。
+#[must_use]
 pub fn report() -> String {
     let t = table();
     let mut out = String::new();

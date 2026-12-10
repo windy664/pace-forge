@@ -28,6 +28,46 @@
 base64、zlib、jsoncpp、`ptrace` 反调试）。**这些常量的真实来源未定位**，
 现有值按【实机联调】这一级引用，不要再说「从 so 里读出来的」。
 
+## 二之二、7.4.21 复核：两条常量出处的实证（2026-11-29）
+
+上一节说「该 so 里常量全 0 命中」，7.4.21（code 412）复核后要收窄——K 表与盐确实不在，
+但**响应验签公钥在**：
+
+- `RESP_VERIFY_SPKI_B64`：完整 PKCS#1 `RSAPublicKey` DER 在 `libnetseckit-4.2.4.so`
+  文件偏移 `0x1719ae`（`30 81 89 02 81 81 00 cc b3 a6 c5 85 be 65 …`），与
+  `crypto/consts.rs` 里的 base64 解码结果逐字节一致（9 字节特征片段全包唯一命中）。
+  推测厂商把验签钥匙托管给了 NetSecKit 的密码学后端。
+- `GT_KEY`：XOR `0x6e` 混淆形态同时出现在 `libgtcore.so` @`0x5807` 与
+  `libgtc4core.so` @`0x54e7`，解混淆后与 `crypto/geetoken.rs` 的
+  `b"WS1nbWQfMJ1merhqY5RsFZIxrJ/54JE="` 一致。
+- **仍然全库 0 命中**：`SIGN_SALT`、请求 RSA 公钥（模数 `b9a6a953…`）、
+  `KEYDATA_TAIL`（`ABCDEFGHIJKLMN12`）——dex 字符串表、全部 so 的 base64 / 原始 DER /
+  十进制 byte-array 三种形态都不在，维持【实机联调】证据级。
+- 反例提醒：dex 里 13 条 `MIGfMA0GCSqGSIb3` 开头、尾部乱码的字符串是第三方 SDK 的
+  混淆存钥形态（前 16 字符保留可读前缀），与业务两把钥匙无字符关系，后续搜索别当命中。
+
+## 二之三、两个未实现端点的存活探测（2026-11-29）
+
+7.4.20/7.4.21 的 dex 里有两个字符串端点，代码从未调用过。用无凭据请求确认
+它们**真的在服务端路由表里**（不是脱壳残留的死字符串）：
+
+| 请求 | 结果 |
+|---|---|
+| `POST /api/runnings/upload/originalSign`，无 `appVersion` 头 | `500`，`ClientParameterException`，`message = 版本号格式错误!` |
+| `POST /api/v670/runnings/hardware/antCheating/details`，无 `appVersion` 头 | 同上（`500` + 版本号格式错误） |
+| 同上两个路径，带 `appVersion: 7.4.20` + 一套设备头 | `200`，`content-length: 0`（无登录态时服务端兜底空响应） |
+| 对照：`POST /api/runnings/upload/notExistProbe`（随机路径） | `404`，`Not Found` |
+| 对照：`POST /api/runnings/upload`（真实前缀但不完整） | `404`，`Not Found` |
+
+结论：**两个端点都注册在服务端**。判断依据是 `500` 业务异常与 `404` 路由缺失
+的差别——前者说明请求已经进到控制器、只在版本号校验处被拦下。带版本头后拿到
+`200` 空体，说明往下需要登录态和 `headerSign` 信封，浏览器/curl 层探不动了。
+
+`originalSign` 的语义还没坐实：名字像是「把 originalSign 单独上传」，也可能是
+`save/record` 的补校验通道。要判断必须带有效账号跑一次（`docs/notes/FRIDADUMP-7420-CHECK.md`
+§7 已记）。`antCheating/details` 同理，它对应实体
+`AntCheatingDetailsEntity{config, list}`，读回来能知道服务端记了哪些硬件反作弊项。
+
 ## 三、7.4.20 相对 7.4.01 的真实变化
 
 | 项 | 结论 |
@@ -42,6 +82,27 @@ base64、zlib、jsoncpp、`ptrace` 反调试）。**这些常量的真实来源�
 | 人脸 | 商汤模型下线，改**百度 + 支付宝**（`v70380/run/alipay/auth`、`v70103/user/face/upload`） |
 | 旧报告漏掉的端点 | `api/runnings/upload/originalSign` |
 
+## 三之二、7.4.20 → 7.4.21：协议面零变化（2026-11-29）
+
+两版脱壳实物差分（`Inverx/Reverse-Archive`）：
+
+| 对照项 | 结果 |
+|---|---|
+| `v7xxxx` 端点字面量 | 62 = 62，逐一相同 |
+| `/api/` 完整路径 | 22 = 22，无增删 |
+| `zjwh` 抽为 native 的方法清单 | diff 为空 |
+| 点级校验相关字段 | 两版同名同量 |
+
+差异只有 versionName/versionCode（411 → 412）与混淆名翻新，是纯跟版 patch。
+`DEFAULT_APP_VERSION` 仍留 `7.4.20`：协议没变，且服务端是否对版本号设下限尚未验证
+（本次无真机流量对照）。要升到 7.4.21 得先答这个问题，别只因为「样本更新」就改。
+
+点级校验字段是**双层**设计，核对时先分清层，否则会得出「字段被改名」的假结论：
+
+- Dart 层（`libapp.so`）：`isPaceOutOfRange` / `isStepMaxOutOfRange` /
+  `isStepMinOutOfRange` / `paceLimitLines`；
+- dex 配置层：`paceLimitEnabled` / `stepLimit`。
+
 ## 四、仍然只有推断的（别当结论用）
 
 1. OBS key `run_data/{YYYYMMDDHH}/{uuid}.json` —— **线上探测**得出（13 候选逐个 GetObject），
@@ -50,6 +111,11 @@ base64、zlib、jsoncpp、`ptrace` 反调试）。**这些常量的真实来源�
 3. `avgStep` 是段步数还是步频 —— issue #12 未决。
 4. `131072` 状态位 —— 只有「首段恒打」的观测。
 5. `speedStandard=900` / `intervalStepModel=0` —— 单一学校样本的常量。
+6. **埋点零上报**：`crypto/consts.rs::hosts` 里的 `DATAPOINT` / `PARTNER` 声明后
+   全仓库无消费者，而真机 7.4.21 会发 `v76/startup/pv`、`v76/datacollection/pv`、
+   `v70260/datacollection/ad/pv`、`v70240/run/pv`。服务端把提交表与埋点表按 uid join
+   就能看到「有记录、pv 0 条」。目前没有证据表明服务端强制校验它（#51 的判定与这个
+   缺口的关联未证实），但这属于已知盲区，改判定策略前先记住它。
 
 ## 四之二、真机采样点距差 3 倍（别再按单一"真机值"改代码）
 

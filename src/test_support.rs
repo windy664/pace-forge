@@ -1,3 +1,8 @@
+#![allow(
+    clippy::map_unwrap_or,
+    reason = "unwrap_or 与 map_or 的求值时机在这里有语义差别"
+)]
+
 //! 测试专用工具：一次性隔离目录。
 //!
 //! 存在的理由是**一次真实的教训**：跑 `cargo test` 把用户本地的

@@ -14,7 +14,7 @@
 //! 运动世界校园版协议工具。
 //!
 //! 分层：
-//! - [`crypto`]  NetSecKit 加密（已对真实服务器验证）
+//! - [`crypto`]  `NetSecKit` 加密（已对真实服务器验证，来自 `pace-forge-protocol`）
 //! - [`api`]     请求组装与业务接口
 //! - [`web`]     Web 控制台（登录 / 记录 / 轨迹地图）
 //! - [`track`]   轨迹生成与 10 秒分桶
@@ -22,11 +22,13 @@
 //! - `cli`       命令行入口（`pace-forge help`，见 `main.rs`）
 
 pub mod api;
-pub mod crypto;
-pub mod error;
-pub mod number;
 pub mod track;
 pub mod web;
+
+/// 协议基础层（`crates/pace-forge-protocol`）：类型化错误、数字转换约定与
+/// `NetSecKit` 加密。单独成 crate，改它们不必重编 api / web / track。
+pub use pace_forge_protocol as protocol;
+pub use pace_forge_protocol::{crypto, error, number};
 
 pub use error::ErrorKind as Error;
 /// 配置层（`crates/pace-forge-config`）：`config.toml` + `PACE_*` 环境变量

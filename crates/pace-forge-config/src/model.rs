@@ -1,3 +1,12 @@
+#![allow(
+    clippy::struct_excessive_bools,
+    reason = "这是从真机配置直接映射过来的开关集合"
+)]
+#![allow(
+    clippy::too_many_lines,
+    reason = "这些是平铺的数据表、注册表或测试夹具，按行数切开反而看不出全貌"
+)]
+
 //! 类型化配置结构（消费方读这里）。
 
 use crate::value::Sources;
@@ -75,7 +84,7 @@ pub struct Run {
     ///
     /// 实测（2026-11-27）：默认值是 2 时，提交出去的那条**里程算进了学期
     /// 有效里程（15.77→18.03km），但「有效次数」还是 0** —— 户外跑口径
-    /// 不计次数。而且 `should_try_stadium` 要求 run_mode==1，runMode=2 根本
+    /// 不计次数。而且 `should_try_stadium` 要求 `run_mode==1`，`runMode=2` 根本
     /// 不会试操场轨迹 ⇒ 刷出来的是 route 兜底那条（首次经过次序靠种子凑）。
     /// 户外跑要走 `run-free`（显式传 runMode=2 + sportType=4）。
     pub run_mode: i64,
@@ -136,6 +145,11 @@ pub struct Run {
     /// 之后本来值得再试一条；但「提交成功」不等于「没被标记」，所以这个
     /// 开关必须显式开、并且把开关名打进日志，留痕。
     pub ignore_cheat_flag: bool,
+    /// 调试：路线规划时打印必经点的首次经过次序（默认关）。
+    ///
+    /// 以前只有一个裸环境变量 `PACE_DEBUG_ORDER` 在读，不在注册表里——而
+    /// `config` 表尾写着「清单外的 PACE_* 不会被读取」（#21 的同一个问题）。
+    pub debug_order: bool,
     /// 策略响应落盘目录（排障用）；空 = 不落盘。
     pub dump_policy: String,
     /// 步频回归截距（`cadence = 截距 + 斜率×v`）；None = 用内置默认 34.4。
@@ -164,6 +178,7 @@ impl Default for Run {
             ignore_daily_limit: false,
             startup_dist_ratio: 0.011,
             ignore_cheat_flag: false,
+            debug_order: false,
             dump_policy: String::new(),
         }
     }
@@ -214,10 +229,11 @@ impl Config {
     ///
     /// 这份映射是注册表与结构体字段之间的**唯一桥梁**：新增开关时两边
     /// 各改一处，`registry_matches_config_keys` 测试保证不改就测试失败。
+    #[must_use]
     pub fn key_values(&self) -> Vec<(&'static str, String)> {
         let f = |v: f64| fmt_float(v);
         let b = |v: bool| if v { "1" } else { "0" };
-        let opt = |v: Option<f64>| v.map(f).unwrap_or_else(|| "未设置".into());
+        let opt = |v: Option<f64>| v.map_or_else(|| "未设置".into(), f);
         vec![
             (
                 "server.token",
@@ -273,6 +289,7 @@ impl Config {
             ),
             ("run.run_mode", self.run.run_mode.to_string()),
             ("run.step_m", f(self.run.step_m)),
+            ("run.startup_dist_ratio", f(self.run.startup_dist_ratio)),
             ("run.bulge_max", f(self.run.bulge_max)),
             (
                 "run.pt_scheme",
@@ -316,6 +333,7 @@ impl Config {
                 "run.ignore_cheat_flag",
                 b(self.run.ignore_cheat_flag).into(),
             ),
+            ("run.debug_order", b(self.run.debug_order).into()),
             (
                 "run.dump_policy",
                 if self.run.dump_policy.is_empty() {

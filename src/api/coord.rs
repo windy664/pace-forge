@@ -12,7 +12,7 @@
 /// 百度坐标的极坐标偏移常数。
 const X_PI: f64 = std::f64::consts::PI * 3000.0 / 180.0;
 /// GCJ-02 用的克拉索夫斯基椭球长半轴。
-const WGS_A: f64 = 6378245.0;
+const WGS_A: f64 = 6_378_245.0;
 /// 第一偏心率平方。
 const WGS_EE: f64 = 0.006_693_421_622_965_94;
 
@@ -56,6 +56,7 @@ fn transform_lng(x: f64, y: f64) -> f64 {
 }
 
 /// WGS84 → GCJ-02（火星坐标）。
+#[must_use]
 pub fn wgs84_to_gcj02(lat: f64, lng: f64) -> (f64, f64) {
     if out_of_china(lat, lng) {
         return (lat, lng);
@@ -72,28 +73,32 @@ pub fn wgs84_to_gcj02(lat: f64, lng: f64) -> (f64, f64) {
 }
 
 /// GCJ-02 → BD-09。
+#[must_use]
 pub fn gcj02_to_bd09(gcj_lat: f64, gcj_lng: f64) -> (f64, f64) {
     let z = (gcj_lng * gcj_lng + gcj_lat * gcj_lat).sqrt() + 0.00002 * (gcj_lat * X_PI).sin();
-    let theta = gcj_lat.atan2(gcj_lng) + 0.000003 * (gcj_lng * X_PI).cos();
+    let theta = gcj_lat.atan2(gcj_lng) + 0.000_003 * (gcj_lng * X_PI).cos();
     (z * theta.sin() + 0.006, z * theta.cos() + 0.0065)
 }
 
 /// BD-09 → GCJ-02。
+#[must_use]
 pub fn bd09_to_gcj02(bd_lat: f64, bd_lng: f64) -> (f64, f64) {
     let x = bd_lng - 0.0065;
     let y = bd_lat - 0.006;
     let z = (x * x + y * y).sqrt() - 0.00002 * (y * X_PI).sin();
-    let theta = y.atan2(x) - 0.000003 * (x * X_PI).cos();
+    let theta = y.atan2(x) - 0.000_003 * (x * X_PI).cos();
     (z * theta.sin(), z * theta.cos())
 }
 
 /// WGS84 → BD-09。
+#[must_use]
 pub fn wgs84_to_bd09(lat: f64, lng: f64) -> (f64, f64) {
     let (g_lat, g_lng) = wgs84_to_gcj02(lat, lng);
     gcj02_to_bd09(g_lat, g_lng)
 }
 
 /// BD-09 → WGS84。
+#[must_use]
 pub fn bd09_to_wgs84(bd_lat: f64, bd_lng: f64) -> (f64, f64) {
     let (g_lat, g_lng) = bd09_to_gcj02(bd_lat, bd_lng);
     // 逆变换用一次迭代逼近
@@ -154,7 +159,7 @@ mod tests {
     /// 差一档、且能来回换」，具体差值不再对外。
     #[test]
     fn probe_bd09_gcj02_relation() {
-        let (lat, lon) = (47.384686_f64, 103.961263_f64);
+        let (lat, lon) = (47.384_686_f64, 103.961_263_f64);
         let (glat, glon) = bd09_to_gcj02(lat, lon);
 
         let (c_lat, c_lng) = bd09_to_gcj02(lat, lon);

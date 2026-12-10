@@ -12,3 +12,6 @@ pace-forge-device-id*
 
 # 构建产物（musl 静态二进制）
 /pace-forge-musl
+
+# 前端构建依赖与产物以外的中间物
+web/node_modules/

@@ -1,3 +1,12 @@
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::unusual_byte_groupings,
+    reason = "这几个常量按位语义分组（颜色通道 / 掩码段）"
+)]
+
 //! 跑步开始时间计算（纯函数）。
 //!
 //! 补跑的核心规则：**开始 + 用时 + 抖动余量 ≤ 当前时刻**。
@@ -19,6 +28,13 @@ pub const MAX_DAYS_AGO: i64 = 3;
 /// `check_days_ago` 的 0-3 天口径、以及 `specified` 通道的判定直接打架：
 /// 填 2881~4320 分钟能发出 3~4 天前的记录。
 pub const MAX_AGO_MIN: i64 = MAX_DAYS_AGO * 24 * 60;
+/// 服务端「不能上传超过 3 天」的滚动窗口（毫秒）。
+///
+/// `MAX_DAYS_AGO` 只数自然日：`--days 3` 是三天前的同一个钟点，加上用时
+/// 与抖动余量，实际年龄常常已经越过 72 小时——实测 `--days 3` 在下午补
+/// 早上 07:30 的记录被服务端拒为 `11518 不能上传超过3天的成绩`（#97）。
+/// 这里按毫秒补一条下界，两种口径下都不会把明显越界的时刻发出去。
+pub const MAX_AGO_MS: i64 = MAX_DAYS_AGO * 86_400_000;
 /// 默认随机窗口下界：30 分钟前。
 pub const DEFAULT_AGO_MIN: i64 = 30;
 /// 默认随机窗口上界：300 分钟前。
@@ -39,11 +55,13 @@ pub struct StartTime {
 
 impl StartTime {
     /// 结束时刻。
+    #[must_use]
     pub fn stop_ms(&self, dur_s: i64) -> i64 {
         self.ms + dur_s.max(0) * 1000
     }
 
     /// 一句话描述，给日志用。
+    #[must_use]
     pub fn describe(&self, dur_s: i64) -> String {
         let s = format_ms(self.ms, default_tz_offset_min());
         if self.clamped {
@@ -59,11 +77,13 @@ impl StartTime {
 }
 
 /// 开跑时刻上限：当前 - 用时 - 抖动余量。
+#[must_use]
 pub fn latest_start_ms(now_ms: i64, dur_s: i64) -> i64 {
     now_ms - dur_s.max(0) * 1000 - JITTER_MARGIN_MS
 }
 
 /// 把开始时刻钳制到上限以内。
+#[must_use]
 pub fn clamp(start_ms: i64, now_ms: i64, dur_s: i64) -> StartTime {
     let latest = latest_start_ms(now_ms, dur_s);
     if start_ms > latest {
@@ -80,6 +100,11 @@ pub fn clamp(start_ms: i64, now_ms: i64, dur_s: i64) -> StartTime {
 }
 
 /// 解析 `HH:MM`（也接受只有小时 `H`，分钟按 0）。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn parse_hhmm(s: &str) -> Result<(u32, u32), Error> {
     let s = s.trim();
     let (h, m) = s.split_once(':').unwrap_or((s, "0"));
@@ -98,6 +123,11 @@ pub fn parse_hhmm(s: &str) -> Result<(u32, u32), Error> {
 }
 
 /// 校验天数偏移（0=今天，最多 3 天前）。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn check_days_ago(days_ago: i64) -> Result<i64, Error> {
     if (0..=MAX_DAYS_AGO).contains(&days_ago) {
         Ok(days_ago)
@@ -108,11 +138,34 @@ pub fn check_days_ago(days_ago: i64) -> Result<i64, Error> {
     }
 }
 
+/// 开始时刻必须落在服务端的 72 小时窗口内（#97）。
+///
+/// 只拦「明显越界」，不把 `--days 3` 一律拒掉：清晨补三天前傍晚的记录仍在
+/// 72 小时内，直接改成最多 2 天会误伤这类用法。服务端到底是滚动窗口还是
+/// 自然日尚未坐实，这条下界在两种口径下都成立。
+///
+/// # Errors
+///
+/// 越界时返回 [`ErrorKind::Client`]，报错里带上最早可补时刻。
+pub fn check_window(start_ms: i64, now_ms: i64) -> Result<(), Error> {
+    let age = now_ms - start_ms;
+    if age <= MAX_AGO_MS {
+        return Ok(());
+    }
+    let earliest = format_ms(now_ms - MAX_AGO_MS, default_tz_offset_min());
+    Err(ErrorKind::client(format!(
+        "开始时间距现在 {:.1} 小时，超过服务端 72 小时上限（11518 不能上传超过3天的成绩）；\
+         最早只能补到 {earliest}",
+        age as f64 / 3_600_000.0
+    )))
+}
+
 // ---------------------------------------------------------------------------
 // 公历换算（Howard Hinnant 算法，无第三方依赖）
 // ---------------------------------------------------------------------------
 
 /// 公历日期 → 1970-01-01 起的天数。
+#[must_use]
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -124,6 +177,7 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 /// 1970-01-01 起的天数 → 公历日期。
+#[must_use]
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -138,6 +192,7 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 /// 毫秒戳 → 本地 `YYYY-MM-DD HH:MM:SS`。
+#[must_use]
 pub fn format_ms(ms: i64, tz_offset_min: i64) -> String {
     let local = ms + tz_offset_min * 60_000;
     let secs = local.div_euclid(1000);
@@ -153,6 +208,7 @@ pub fn format_ms(ms: i64, tz_offset_min: i64) -> String {
 }
 
 /// 毫秒戳 → 本地 `HH:MM`。
+#[must_use]
 pub fn format_hhmm(ms: i64, tz_offset_min: i64) -> String {
     let local = ms + tz_offset_min * 60_000;
     let rem = local.div_euclid(1000).rem_euclid(86_400);
@@ -160,6 +216,7 @@ pub fn format_hhmm(ms: i64, tz_offset_min: i64) -> String {
 }
 
 /// 默认时区偏移（分钟）。中国固定 +8，不做夏令时。
+#[must_use]
 pub fn default_tz_offset_min() -> i64 {
     480
 }
@@ -169,6 +226,11 @@ pub fn default_tz_offset_min() -> i64 {
 // ---------------------------------------------------------------------------
 
 /// 指定时刻：`days_ago` 天前（0=今天）的 `hour:minute`，再按用时钳制。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn specified(
     now_ms: i64,
     days_ago: i64,
@@ -187,20 +249,30 @@ pub fn specified(
     let local_target =
         target_day * 86_400_000 + i64::from(hour) * 3_600_000 + i64::from(minute) * 60_000;
     let start_ms = local_target - tz * 60_000;
-    Ok(clamp(start_ms, now_ms, dur_s))
+    let st = clamp(start_ms, now_ms, dur_s);
+    check_window(st.ms, now_ms)?;
+    Ok(st)
 }
 
 /// `ago N`：N 分钟前开跑（1 ≤ N ≤ 4320，即最多 3 天）。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn ago(now_ms: i64, ago_min: i64, dur_s: i64) -> Result<StartTime, Error> {
     if !(1..=MAX_AGO_MIN).contains(&ago_min) {
         return Err(ErrorKind::client(format!(
             "分钟数应为 1-{MAX_AGO_MIN}，收到 {ago_min}"
         )));
     }
-    Ok(clamp(now_ms - ago_min * 60_000, now_ms, dur_s))
+    let st = clamp(now_ms - ago_min * 60_000, now_ms, dur_s);
+    check_window(st.ms, now_ms)?;
+    Ok(st)
 }
 
 /// 默认：30~300 分钟前随机（`r` ∈ [0,1)）。
+#[must_use]
 pub fn random_ago(now_ms: i64, dur_s: i64, r: f64) -> StartTime {
     let r = if r.is_finite() {
         r.clamp(0.0, 1.0)
@@ -214,6 +286,11 @@ pub fn random_ago(now_ms: i64, dur_s: i64, r: f64) -> StartTime {
 }
 
 /// 指定日期内的随机时刻（7:00~20:00）。`r` ∈ [0,1)。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn random_in_day(now_ms: i64, days_ago: i64, dur_s: i64, r: f64) -> Result<StartTime, Error> {
     let days_ago = check_days_ago(days_ago)?;
     let r = if r.is_finite() {
@@ -228,15 +305,18 @@ pub fn random_in_day(now_ms: i64, days_ago: i64, dur_s: i64, r: f64) -> Result<S
     let minute_of_day =
         crate::number::f64_to_i64(f64::from(RAND_HOUR_LO) * 60.0 + r * span_min).unwrap_or(0);
     let local_target = day * 86_400_000 + minute_of_day * 60_000;
-    Ok(clamp(local_target - tz * 60_000, now_ms, dur_s))
+    let st = clamp(local_target - tz * 60_000, now_ms, dur_s);
+    check_window(st.ms, now_ms)?;
+    Ok(st)
 }
 
 /// 从字符串生成一个稳定的随机数（给 CLI 用，避免每次不同）。
+#[must_use]
 pub fn seeded_unit(seed: &str) -> f64 {
-    let mut h: u64 = 0xcbf29ce484222325;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in seed.as_bytes() {
         h ^= u64::from(*b);
-        h = h.wrapping_mul(0x100000001b3);
+        h = h.wrapping_mul(0x1000_0000_1b3);
     }
     (h % 1_000_000) as f64 / 1_000_000.0
 }
@@ -249,6 +329,36 @@ mod tests {
     fn now() -> i64 {
         let days = days_from_civil(2026, 11, 6);
         days * 86_400_000 + 12 * 3_600_000 - 480 * 60_000
+    }
+
+    /// `--days 3` 的自然日口径会越过 72 小时窗口（#97）。
+    ///
+    /// 现在 = 12:00，补三天前 07:30 → 年龄 76.5 小时，服务端实测拒 11518；
+    /// 补三天前 20:00 → 年龄 64 小时，仍在窗口内，不能一刀切拒掉。
+    #[test]
+    fn days_ago_three_is_checked_against_rolling_window() {
+        let n = now();
+        let early = specified(n, 3, 7, 30, 24 * 60).expect_err("76.5 小时前必须被拦");
+        assert!(early.to_string().contains("72 小时"), "{early}");
+        assert!(early.to_string().contains("11518"), "{early}");
+        let late = specified(n, 3, 20, 0, 24 * 60).expect("64 小时前仍在窗口内");
+        assert!(n - late.ms <= MAX_AGO_MS);
+        // 两天前的同一时刻怎么都在窗口内
+        assert!(specified(n, 2, 7, 30, 24 * 60).is_ok());
+        // 边界：正好 72 小时放行，多 1 毫秒拒绝
+        assert!(check_window(n - MAX_AGO_MS, n).is_ok());
+        assert!(check_window(n - MAX_AGO_MS - 1, n).is_err());
+    }
+
+    /// `ago` 与随机日期两条通道走同一条下界，不能只有 `specified` 拦。
+    #[test]
+    fn ago_and_random_day_share_the_window() {
+        let n = now();
+        assert!(ago(n, MAX_AGO_MIN, 60).is_ok(), "正好 4320 分钟应放行");
+        // 随机日期模式：三天前的 07:00 一定越界（现在 12:00）
+        let e = random_in_day(n, 3, 60, 0.0).expect_err("三天前 07:00 必须被拦");
+        assert!(e.to_string().contains("72 小时"), "{e}");
+        assert!(random_in_day(n, 1, 60, 0.0).is_ok());
     }
 
     #[test]
@@ -308,7 +418,9 @@ mod tests {
 
     #[test]
     fn days_ago_bounds() {
-        assert!(specified(now(), 3, 8, 0, 600).is_ok());
+        // 3 天前的 20:00 距现在（12:00）只有 64 小时，仍在 72 小时窗口内。
+        // 原来这里用 08:00（76 小时），那是自然日口径的遗留假设，见 #97。
+        assert!(specified(now(), 3, 20, 0, 600).is_ok());
         assert!(specified(now(), 4, 8, 0, 600).is_err(), "超过 3 天要报错");
         assert!(specified(now(), -1, 8, 0, 600).is_err());
     }

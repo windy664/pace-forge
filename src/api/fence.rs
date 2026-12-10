@@ -1,3 +1,24 @@
+#![allow(
+    clippy::assert_is_empty,
+    reason = "断言统一写成 assert_eq! 形态，与相邻的长度断言保持一致"
+)]
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::doc_markdown,
+    reason = "文档里这些是专有名词和路径，加反引号会把正文切碎"
+)]
+#![allow(
+    clippy::map_unwrap_or,
+    reason = "unwrap_or 与 map_or 的求值时机在这里有语义差别"
+)]
+#![allow(
+    clippy::redundant_closure_for_method_calls,
+    reason = "闭包写法与相邻的 map 链一致，换成方法引用会让类型推断更绕"
+)]
+
 //! 电子围栏：`POST /api/v1/getGeoFenceForRun`。
 //!
 //! 返回 `data.geoFences[]`，每个围栏是一圈 BD-09 坐标点。学校通常返回多个
@@ -58,6 +79,7 @@ pub struct Fence {
 ///
 /// 宽容处理：坐标可能在 `lat/lon`（BD-09）或 `glat/glon`（GCJ-02），也可能
 /// 两者都有但其中一套是 0。只有两套都拿不到的条目才丢弃。
+#[must_use]
 pub fn parse_pass_points(v: &Value) -> Vec<PassPoint> {
     let arr = match v.get("passPoints") {
         Some(Value::Array(a)) => a.clone(),
@@ -66,7 +88,7 @@ pub fn parse_pass_points(v: &Value) -> Vec<PassPoint> {
     };
     arr.iter()
         .filter_map(|p| {
-            let num = |k: &str| p.get(k).and_then(|x| x.as_f64());
+            let num = |k: &str| p.get(k).and_then(serde_json::Value::as_f64);
             let (mut lat, mut lon) = (num("lat").unwrap_or(0.0), num("lon").unwrap_or(0.0));
             let (glat, glon) = (num("glat").unwrap_or(0.0), num("glon").unwrap_or(0.0));
             // 只有 GCJ 坐标时反推 BD-09，交给 coord 统一处理
@@ -104,6 +126,7 @@ pub type PassPointItems = (Vec<Value>, Vec<(f64, f64)>, Vec<(f64, f64)>);
 ///
 /// 返回 `(items, bd_coords, gcj_coords)`：`items` 可直接进 `fixed_point_json`，
 /// 两套坐标给规划器用（路网是 WGS84→BD09，展示层是 GCJ-02）。
+#[must_use]
 pub fn pass_point_items(points: &[PassPoint]) -> PassPointItems {
     let mut items = Vec::with_capacity(points.len());
     let mut bd = Vec::with_capacity(points.len());
@@ -165,6 +188,11 @@ pub struct FencePick {
 ///
 /// **可能返回空数组**：`geoFences` 显式为 null（学校没配围栏）。调用方取
 /// 中心点走 [`center_from_fences`] / [`fetch_center`]，别直接索引 `[0]`。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn fetch_fences(client: &Client) -> Result<Vec<Fence>, Error> {
     let raw = client.request(
         "POST",
@@ -197,6 +225,11 @@ pub fn fetch_fences(client: &Client) -> Result<Vec<Fence>, Error> {
 ///
 /// `fetch_fences` 在 `geoFences=null` 时返回空数组（issue #34），调用方
 /// 直接取 `[0]` 会 panic（issue #36）。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn center_from_fences(fences: &[Fence]) -> Result<(f64, f64), Error> {
     let ring = match fences.first() {
         Some(f) if f.ring.len() >= 3 => &f.ring,
@@ -215,12 +248,18 @@ pub fn center_from_fences(fences: &[Fence]) -> Result<(f64, f64), Error> {
 /// 围栏锚点：配置 `run.center_lat` / `run.center_lng`（env
 /// `PACE_CENTER_LAT` / `PACE_CENTER_LNG`）。成对校验在配置加载时完成，
 /// 这里只负责照搬。
+#[must_use]
 pub fn env_anchor() -> Option<(f64, f64)> {
     let cfg = crate::config::global();
     Some((cfg.run.center_lat?, cfg.run.center_lng?))
 }
 
 /// 锚点优先，否则取围栏质心。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn choose_center(anchor: Option<(f64, f64)>, fences: &[Fence]) -> Result<(f64, f64), Error> {
     match anchor {
         Some(a) => Ok(a),
@@ -229,6 +268,11 @@ pub fn choose_center(anchor: Option<(f64, f64)>, fences: &[Fence]) -> Result<(f6
 }
 
 /// CLI 的中心点来源：有锚点不发请求，否则拉围栏取质心。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn fetch_center(client: &Client) -> Result<(f64, f64), Error> {
     match env_anchor() {
         Some(a) => Ok(a),
@@ -236,17 +280,47 @@ pub fn fetch_center(client: &Client) -> Result<(f64, f64), Error> {
     }
 }
 
-/// 响应里 `geoFences` 是否为**显式 null**（= 服务端没配置围栏）。
+/// 从响应里定位 `geoFences` 字段本身（不解引用、不判空）。
+///
+/// 四种信封都见过：
+/// - `data.geoFences`——围栏接口的常规形态；
+/// - `data.geoFence.geoFences`——策略响应里的嵌套形态（issue #76 南华实测，
+///   多包一层 `geoFence` 对象，里面还有 `updateTime`）；
+/// - 顶层的 `geoFences` / `geoFence.geoFences`——没有 `data` 包装的兼容形态。
+///
+/// `data: null` 当没有包装处理，回落到顶层。
+fn geo_fences_raw(v: &Value) -> Option<&Value> {
+    let data = v.get("data").filter(|d| !d.is_null()).unwrap_or(v);
+    data.get("geoFences")
+        .or_else(|| data.get("geoFence").and_then(|g| g.get("geoFences")))
+        .or_else(|| v.get("geoFences"))
+        .or_else(|| v.get("geoFence").and_then(|g| g.get("geoFences")))
+}
+
+/// 响应里 `geoFences` 是否表示「服务端没配置围栏」。
 ///
 /// 和「有内容但解析不出边界」要分开：前者是学校真没配，后者是形状不认识。
 /// 混成一类会让没配围栏的学校跑不了计分跑（issue #34）。
+///
+/// 「没配」不止 `null` 一种写法，实测过这些（#76 南华、#77 另一校）：
+/// - `geoFences: null`——issue #34；
+/// - `geoFences: []`——有字段没内容（#76 的策略响应里就是这个）；
+/// - `geoFences: [null]`——数组里占了个位、内容是空的（#77 日志里 `[null]`）；
+/// - 字段整个缺失 / `data: null`——服务端这个校区没有围栏数据。
+/// - 序列化的字符串 `"[]"` / `"null"`——老客户端口径。
+///
+/// 这些都是「学校没配」，不是「解析失败」：报错只会让用户反复重试。
+#[must_use]
 pub fn geo_fences_unconfigured(v: &Value) -> bool {
-    matches!(
-        v.get("data")
-            .and_then(|d| d.get("geoFences"))
-            .or_else(|| v.get("geoFences")),
-        Some(Value::Null)
-    )
+    match geo_fences_raw(v) {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(a)) => a.is_empty() || a.iter().all(Value::is_null),
+        Some(Value::String(t)) => {
+            let t = t.trim();
+            t.is_empty() || t == "[]" || t == "null"
+        }
+        _ => false,
+    }
 }
 
 /// 从 `geoFences` 的取值里抠出围栏条目，解析不出的形状一律返回空，
@@ -304,10 +378,7 @@ fn truncate_str(s: &str, max: usize) -> String {
 /// 只用于错误信息，不参与业务逻辑。字段名一并列出——服务端若把
 /// `points` 改名成别的，光看「点数为 0」是查不出来的。
 fn fence_diag(v: &Value) -> String {
-    let data = v.get("data").unwrap_or(v);
-    let raw = data.get("geoFences").or_else(|| v.get("geoFences"));
-
-    let Some(raw) = raw else {
+    let Some(raw) = geo_fences_raw(v) else {
         return "响应里没有 geoFences 字段".into();
     };
     let items = fence_items_from(raw, 0);
@@ -350,7 +421,7 @@ fn fence_diag(v: &Value) -> String {
         .map(|f| {
             f.get("points")
                 .and_then(|p| p.as_array())
-                .map_or(0, |a| a.len())
+                .map_or(0, std::vec::Vec::len)
                 .to_string()
         })
         .collect();
@@ -368,11 +439,13 @@ fn fence_diag(v: &Value) -> String {
 }
 
 /// 解析围栏响应。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn parse_fences(v: &Value) -> Result<Vec<Fence>, Error> {
-    let data = v.get("data").unwrap_or(v);
-    let fences = data
-        .get("geoFences")
-        .or_else(|| v.get("geoFences"))
+    let fences = geo_fences_raw(v)
         .map(|value| fence_items_from(value, 0))
         .unwrap_or_default();
 
@@ -424,6 +497,11 @@ fn value_as_i64(value: &Value) -> Option<i64> {
 ///
 /// - 锚点落在围栏内 → 用命中的围栏（多个重叠时合并几何），`runAreaId` 取第一个有 id 的
 /// - 锚点不在任何围栏内 → 取最近的，`fallback = true`，调用方应提示核对定位
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn select_by_anchor(
     fences: &[Fence],
     anchor: (f64, f64),
@@ -443,8 +521,7 @@ pub fn select_by_anchor(
         let polygons = containing.iter().map(|&i| fences[i].ring.clone()).collect();
         let run_area_id = containing
             .iter()
-            .filter_map(|&i| fences[i].id)
-            .next()
+            .find_map(|&i| fences[i].id)
             .unwrap_or(service_area_id);
         return Ok(FencePick {
             selected: SelectedFence {
@@ -495,6 +572,7 @@ pub fn select_by_anchor(
 }
 
 /// 从裸多边形（无 id）里按锚点挑校区。锚点不在任何围栏内时返回 `None`。
+#[must_use]
 pub fn pick_from_polygons(
     polygons: &[Vec<(f64, f64)>],
     anchor: (f64, f64),
@@ -526,9 +604,10 @@ pub fn pick_from_polygons(
 /// 出现在这里——缺了它，服务端就没有「这条记录属于哪个围栏」的凭据。
 ///
 /// `id` 取围栏响应里的原始 id；围栏响应不带 id 时退回 `run_area_id`
-/// （`select_by_anchor` 在没有围栏 id 时会用 service_area_id 兜底）。
+/// （`select_by_anchor` 在没有围栏 id 时会用 `service_area_id` 兜底）。
 /// 坐标按真机那样保留 6 位小数（≈0.1m 精度）：BD-09 原样带出，
 /// GCJ-02 由 BD-09 现算，两套都是真值——真机的 `points[]` 里没有 0 或 -1。
+#[must_use]
 pub fn geo_fence_json(
     run_area_id: i64,
     fence_id: Option<i64>,
@@ -891,24 +970,70 @@ mod tests {
         assert!(fence_diag(&empty).contains("空数组"));
     }
 
-    /// `geoFences: null` = 服务端没配围栏，不能被当成解析失败。
+    /// 服务端「没配围栏」的各种写法都要认成未配置，不能当解析失败。
     ///
     /// issue #34（v0.1.11）：该校围栏下发 null，计分跑直接被「计分跑必须拿到
     /// 官方围栏」拦住。但 service 端判定项里没有围栏这一条。
+    ///
+    /// issue #76/#77：南华大学与另一校的围栏是空数组 / `[null]`，或整段
+    /// `data.geoFence.geoFences` 嵌套，老代码一律报「不成边界」，两校都跑不了。
     #[test]
-    fn geo_fences_null_is_unconfigured_not_error() {
+    fn geo_fences_absent_shapes_are_unconfigured_not_error() {
+        // 显式 null（#34）
         assert!(geo_fences_unconfigured(
             &json!({"data": {"geoFences": null}})
         ));
         assert!(geo_fences_unconfigured(&json!({"geoFences": null})));
-        // 空数组是「有字段但没内容」，走另一条路，不算显式 null
-        assert!(!geo_fences_unconfigured(
-            &json!({"data": {"geoFences": []}})
+        // 空数组（#76 的策略响应里就是 []）
+        assert!(geo_fences_unconfigured(&json!({"data": {"geoFences": []}})));
+        // 数组里只有一个 null（#77 日志里 [null]）
+        assert!(geo_fences_unconfigured(
+            &json!({"data": {"geoFences": [null]}})
         ));
-        assert!(!geo_fences_unconfigured(
+        // 序列化字符串
+        assert!(geo_fences_unconfigured(
             &json!({"data": {"geoFences": "[]"}})
         ));
-        assert!(!geo_fences_unconfigured(&json!({"data": {}})));
+        assert!(geo_fences_unconfigured(
+            &json!({"data": {"geoFences": "null"}})
+        ));
+        // 多包一层 geoFence（#76 的响应形态）
+        assert!(geo_fences_unconfigured(
+            &json!({"data": {"geoFence": {"updateTime": 1_561_910_400_000_i64, "geoFences": []}}})
+        ));
+        // data 整个是 null / 字段整个缺失
+        assert!(geo_fences_unconfigured(
+            &json!({"error": 10000, "data": null})
+        ));
+        assert!(geo_fences_unconfigured(&json!({"data": {}})));
+        // 真有围栏内容时不能误判成「没配」
+        assert!(!geo_fences_unconfigured(&json!({
+            "data": {"geoFences": [{"id": 1, "points": [{"lat": 1.0, "lng": 2.0}]}]}
+        })));
+        assert!(!geo_fences_unconfigured(&json!({
+            "data": {"geoFence": {"geoFences": [{"id": 7, "points": []}]}}
+        })));
+    }
+
+    /// 嵌套在 `geoFence` 里的围栏内容也要能解析出来（不只是判空）。
+    #[test]
+    fn parse_fences_reads_nested_geo_fence_wrapper() {
+        let v = json!({
+            "error": 10000,
+            "data": {"geoFence": {"updateTime": 0, "geoFences": [{
+                "id": 1668,
+                "name": "校区",
+                "points": [
+                    {"lat": 30.500, "lng": 104.000},
+                    {"lat": 30.501, "lng": 104.000},
+                    {"lat": 30.501, "lng": 104.001},
+                    {"lat": 30.500, "lng": 104.001},
+                ]
+            }]}}
+        });
+        let fs = parse_fences(&v).unwrap();
+        assert_eq!(fs.len(), 1);
+        assert_eq!(fs[0].ring.len(), 4);
     }
 
     #[test]

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unnecessary_wraps,
+    reason = "签名要和同类公开入口保持一致（统一返回 Result）"
+)]
+
 //! 单键解析器。每个键一个入口，TOML 和 env 两个来源共用同一份。
 
 use crate::value::Value;
@@ -18,8 +23,8 @@ pub(crate) fn parse_str_trim(raw: &str) -> Result<Value, String> {
 
 /// 布尔词汇表统一为 0/1、true/false、yes/no（大小写不敏感）。
 ///
-/// 旧的散装解析各键口径不一（fence_full 只认 "1"、fixed_strict 还认
-/// "TRUE"、prefer_stadium 认 yes），文档里写过的值全部行为不变；这次
+/// `旧的散装解析各键口径不一（fence_full` 只认 "`1"、fixed_strict` 还认
+/// "`TRUE"、prefer_stadium` 认 yes），文档里写过的值全部行为不变；这次
 /// 统一词汇表属于 issue #53 里声明的兼容性放宽，其余词汇外的值从「静默
 /// 回落」改为「启动报错」。
 pub(crate) fn parse_bool(raw: &str) -> Result<Value, String> {
@@ -44,7 +49,7 @@ fn int_in_range(min: i64, max: i64) -> impl Fn(&str) -> Result<Value, String> {
     }
 }
 
-/// 任意 i64（run_mode：服务端 0/2~6 都当自由跑，实验值不设上限）。
+/// 任意 `i64（run_mode：服务端` 0/2~6 都当自由跑，实验值不设上限）。
 fn parse_int_any(raw: &str) -> Result<Value, String> {
     raw.parse::<i64>()
         .map(Value::Int)

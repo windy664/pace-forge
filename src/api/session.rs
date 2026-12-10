@@ -1,3 +1,20 @@
+#![allow(
+    clippy::assert_is_empty,
+    reason = "断言统一写成 assert_eq! 形态，与相邻的长度断言保持一致"
+)]
+#![allow(
+    clippy::items_after_statements,
+    reason = "局部 use 只服务于紧邻的几行，提到顶部会让可信范围变大"
+)]
+#![allow(
+    clippy::map_unwrap_or,
+    reason = "unwrap_or 与 map_or 的求值时机在这里有语义差别"
+)]
+#![allow(
+    clippy::redundant_closure_for_method_calls,
+    reason = "闭包写法与相邻的 map 链一致，换成方法引用会让类型推断更绕"
+)]
+
 //! 会话与设备身份的持久化。
 //!
 //! 两层必须分开存：
@@ -51,6 +68,7 @@ pub struct Session {
 
 impl Session {
     /// token 和 uid 都在才算已登录（不校验是否过期）。
+    #[must_use]
     pub fn is_valid(&self) -> bool {
         !self.token.is_empty() && !self.uid.is_empty()
     }
@@ -78,8 +96,7 @@ fn resolve_home_dir(
 ) -> PathBuf {
     home.filter(|value| !value.is_empty())
         .or_else(|| user_profile.filter(|value| !value.is_empty()))
-        .map(PathBuf::from)
-        .unwrap_or(fallback)
+        .map_or(fallback, PathBuf::from)
 }
 
 /// 给定 HOME 基目录，拼出数据目录：`<base>/.pace-forge`。
@@ -87,6 +104,7 @@ fn resolve_home_dir(
 /// **纯路径计算，不碰磁盘。** 测试用它把「数据目录」注入成
 /// `std::env::temp_dir()` 下的一次性目录，从而完全不碰真实
 /// `$HOME/.pace-forge/`（否则跑一次 `cargo test` 就会删掉真实登录态）。
+#[must_use]
 pub fn data_dir_in(base: &Path) -> PathBuf {
     base.join(DATA_DIR_NAME)
 }
@@ -95,6 +113,7 @@ pub fn data_dir_in(base: &Path) -> PathBuf {
 ///
 /// 设了就用它，**不再追加 `.pace-forge`**——用户给的是「数据放哪儿」，不是
 /// 「HOME 在哪儿」。多实例、把凭证放加密盘、CI 隔离都靠这个开关。
+#[must_use]
 pub fn data_dir_override() -> Option<PathBuf> {
     // 原文直用（不 trim）：与旧 `var_os` 语义一致
     let cfg = crate::config::global();
@@ -110,6 +129,7 @@ pub fn data_dir_override() -> Option<PathBuf> {
 /// `save_session` / `accounts::save` / `client::persistent_device_id` /
 /// `track::roadnet` 的四类缓存 / `track::tileroad` 的瓦片 / `policy` 的
 /// 调试转储都走它。
+#[must_use]
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = data_dir_override() {
         return dir;
@@ -173,7 +193,7 @@ pub(crate) fn write_file_private(path: &Path, data: &[u8]) -> Result<(), Error> 
     let mut f = std::fs::File::create(&tmp)
         .map_err(|e| ErrorKind::client(format!("写入 {} 失败: {e}", tmp.display())))?;
     use std::io::Write;
-    let write_res = f.write_all(data).and_then(|_| f.sync_all());
+    let write_res = f.write_all(data).and_then(|()| f.sync_all());
     drop(f);
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);
@@ -227,6 +247,7 @@ fn write_json_below<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<(
 }
 
 /// 读取会话。没有或损坏时返回空会话。
+#[must_use]
 pub fn load_session() -> Session {
     load_session_below(&data_dir())
 }
@@ -240,6 +261,11 @@ pub(crate) fn load_session_below(dir: &Path) -> Session {
 }
 
 /// 写入会话（登录成功后立即调用）。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn save_session(s: &Session) -> Result<(), Error> {
     save_session_below(&data_dir(), s)
 }

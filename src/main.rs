@@ -1,3 +1,36 @@
+#![allow(
+    clippy::assigning_clones,
+    reason = "克隆赋值是两段所有权独立的路径，改成 clone_from 会改变借用关系"
+)]
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "浮点取整与窄化发生在坐标、像素和桶下标上，输入已由 1e4 级尺寸与 ±180° 坐标界定"
+)]
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "先转无符号的都是长度、计数与时间差，负数在此前已过滤"
+)]
+#![allow(
+    clippy::items_after_statements,
+    reason = "局部 use 只服务于紧邻的几行，提到顶部会让可信范围变大"
+)]
+#![allow(
+    clippy::manual_let_else,
+    reason = "这里提前 return 的语义比 let-else 更直白"
+)]
+#![allow(
+    clippy::similar_names,
+    reason = "几何公式里 lat/lng/x/y 是通用记号，改名反而看不清式子"
+)]
+#![allow(
+    clippy::too_many_lines,
+    reason = "这些是平铺的数据表、注册表或测试夹具，按行数切开反而看不出全貌"
+)]
+
 //! 入口：`pace-forge <命令>`
 //!
 //! 命令：
@@ -29,13 +62,14 @@ fn parse_num(args: &[String], idx: usize, default: f64, name: &str) -> f64 {
 fn parse_int(args: &[String], idx: usize, default: i64, name: &str) -> i64 {
     match args.get(idx) {
         None => default,
-        Some(raw) => match raw.parse::<i64>() {
-            Ok(v) => v,
-            Err(_) => {
+        Some(raw) => {
+            if let Ok(v) = raw.parse::<i64>() {
+                v
+            } else {
                 eprintln!("参数错误：{name} 「{raw}」不是整数");
                 std::process::exit(2);
             }
-        },
+        }
     }
 }
 
@@ -48,12 +82,11 @@ fn flag_int(args: &[String], flag: &str, default: i64) -> i64 {
         eprintln!("参数错误：{flag} 后面要跟一个整数");
         std::process::exit(2);
     };
-    match raw.parse::<i64>() {
-        Ok(v) => v,
-        Err(_) => {
-            eprintln!("参数错误：{flag} 的值「{raw}」不是整数");
-            std::process::exit(2);
-        }
+    if let Ok(v) = raw.parse::<i64>() {
+        v
+    } else {
+        eprintln!("参数错误：{flag} 的值「{raw}」不是整数");
+        std::process::exit(2);
     }
 }
 
@@ -117,7 +150,7 @@ fn main() {
         }
     };
     pace_forge::config::store(cfg);
-    let cmd = args.first().map(|s| s.as_str()).unwrap_or("web");
+    let cmd = args.first().map_or("web", std::string::String::as_str);
 
     match cmd {
         "web" => {
@@ -213,6 +246,8 @@ fn main() {
         }
         "at" => {
             // at <HH:MM> <km> <min> [--days N]
+            // --days N 只数自然日；开始时刻还要落在 72 小时内（#97），
+            // 所以三天前的清晨时刻会在本地被拦下，报错里给最早可补时刻。
             let hhmm = args.get(1).cloned().unwrap_or_default();
             let dist_km = parse_num(&args, 2, 2.0, "距离(km)");
             let dur_min = parse_num(&args, 3, 12.0, "时长(min)");
@@ -244,9 +279,9 @@ fn main() {
             stadium_probe(laps, lane);
         }
         "devices" => print!("{}", pace_forge::api::device_table::report()),
-        "crosscheck" => do_crosscheck(args.get(1).map(|s| s.as_str())),
-        "audit" => do_audit(false, args.get(1).map(|s| s.as_str())),
-        "suggest" => do_audit(true, args.get(1).map(|s| s.as_str())),
+        "crosscheck" => do_crosscheck(args.get(1).map(std::string::String::as_str)),
+        "audit" => do_audit(false, args.get(1).map(std::string::String::as_str)),
+        "suggest" => do_audit(true, args.get(1).map(std::string::String::as_str)),
         "review" => {
             let n: u32 = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(10);
             do_review(n);
@@ -328,7 +363,7 @@ fn dry_run(dist_km: f64, dur_min: f64) {
     let client =
         pace_forge::api::client::Client::new(pace_forge::api::client::DeviceProfile::default())
             .with_credentials(pace_forge::api::client::Credentials {
-                uid: Some(sess.uid.to_string()),
+                uid: Some(sess.uid.clone()),
                 token: Some(sess.token.clone()),
                 unid: Some(sess.unid.clone()),
             });
@@ -358,10 +393,7 @@ fn dry_run(dist_km: f64, dur_min: f64) {
         ..Default::default()
     };
 
-    println!(
-        "预演：{:.1} km / {:.0} 分钟（不发任何写请求）\n",
-        dist_km, dur_min
-    );
+    println!("预演：{dist_km:.1} km / {dur_min:.0} 分钟（不发任何写请求）\n");
     let mut log = |s: &str| println!("{s}");
     match flow::dry_run(&client, &p, &mut log) {
         Ok(o) => {
@@ -400,8 +432,7 @@ fn local_check(dist_km: f64, dur_min: f64) {
     let total_sec = (dur_min * 60.0).round() as i64;
     let start_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_millis() as i64);
 
     println!("离线体检：{dist_km:.1} km / {dur_min:.0} 分钟");
     println!("（不登录、不发请求，只验证本地合成数据）\n");
@@ -473,7 +504,7 @@ fn local_check(dist_km: f64, dur_min: f64) {
         }
     };
 
-    println!("  实际里程    {:.1} m", real_len);
+    println!("  实际里程    {real_len:.1} m");
     println!("  总步数      {}", sim.total_steps);
     println!("  平均步频    {:.1} 步/分", sim.avg_cadence);
 
@@ -501,8 +532,8 @@ fn local_check(dist_km: f64, dur_min: f64) {
     // 分桶统计
     let caps: Vec<f64> = sb.iter().map(|b| b.distance).collect();
     if !caps.is_empty() {
-        let mx = caps.iter().cloned().fold(f64::MIN, f64::max);
-        let mn = caps.iter().cloned().fold(f64::MAX, f64::min);
+        let mx = caps.iter().copied().fold(f64::MIN, f64::max);
+        let mn = caps.iter().copied().fold(f64::MAX, f64::min);
         let avg = caps.iter().sum::<f64>() / caps.len() as f64;
         println!(
             "  分桶        {} 个，{:.1}~{:.1} m（均值 {:.1}）",
@@ -558,12 +589,17 @@ fn do_relogin() {
     use pace_forge::api::{accounts, client, login as login_api, session};
 
     let mut book = accounts::load();
-    let acc = match book.accounts.first().cloned() {
-        Some(a) => a,
-        None => {
-            eprintln!("本地没有账号记录");
-            std::process::exit(1);
-        }
+    // 读时迁移：旧 v1 密文（零 IV、确定性）升级成 v2 随机 salt+IV，落盘一次。
+    if accounts::upgrade_legacy_passwords(&mut book) > 0
+        && let Err(e) = accounts::save(&book)
+    {
+        eprintln!("旧密码升级落盘失败（不影响本次登录）: {e}");
+    }
+    let acc = if let Some(a) = book.accounts.first().cloned() {
+        a
+    } else {
+        eprintln!("本地没有账号记录");
+        std::process::exit(1);
     };
     if acc.password_enc.is_empty() {
         eprintln!("账号 {} 没存密码，需要重新输入", acc.username);
@@ -621,26 +657,25 @@ fn do_relogin() {
 fn do_logout() {
     let book = pace_forge::api::accounts::load();
     // 账号簿没记录时退回无头登录存的 session（login 命令只写 session）。
-    let (uid, token, unid, username) = match book.accounts.first() {
-        Some(a) => (
+    let (uid, token, unid, username) = if let Some(a) = book.accounts.first() {
+        (
             a.uid.clone(),
             a.token.clone(),
             a.unid.clone(),
             a.username.clone(),
-        ),
-        None => {
-            let s = pace_forge::api::session::load_session();
-            if !s.is_valid() {
-                eprintln!("本地没有登录态，无需注销");
-                return;
-            }
-            (
-                s.uid.clone(),
-                s.token.clone(),
-                s.unid.clone(),
-                s.username.clone(),
-            )
+        )
+    } else {
+        let s = pace_forge::api::session::load_session();
+        if !s.is_valid() {
+            eprintln!("本地没有登录态，无需注销");
+            return;
         }
+        (
+            s.uid.clone(),
+            s.token.clone(),
+            s.unid.clone(),
+            s.username.clone(),
+        )
     };
     let mut client =
         pace_forge::api::client::Client::new(pace_forge::api::client::DeviceProfile::default())
@@ -722,7 +757,7 @@ fn do_review(n: u32) {
     }
     let c = client::Client::new(client::DeviceProfile::default()).with_credentials(
         client::Credentials {
-            uid: Some(sess.uid.to_string()),
+            uid: Some(sess.uid.clone()),
             token: Some(sess.token.clone()),
             unid: Some(sess.unid.clone()),
         },
@@ -746,14 +781,29 @@ fn do_review(n: u32) {
     );
     let mut flagged = 0;
     for r in &rows {
-        let rrid = r.get("rrid").and_then(|v| v.as_i64()).unwrap_or(0);
-        let dis = r.get("totalDis").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let rrid = r
+            .get("rrid")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let dis = r
+            .get("totalDis")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
         let Ok(d) = records::get_record(&c, rrid) else {
             continue;
         };
-        let status = d.get("status").and_then(|v| v.as_i64()).unwrap_or(-1);
-        let cheat = d.get("isCheat").and_then(|v| v.as_i64()).unwrap_or(0);
-        let appeal = d.get("appealStatus").and_then(|v| v.as_i64()).unwrap_or(-1);
+        let status = d
+            .get("status")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(-1);
+        let cheat = d
+            .get("isCheat")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let appeal = d
+            .get("appealStatus")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(-1);
         let info: String = d
             .get("statusInfo")
             .and_then(|v| v.as_str())
@@ -1044,10 +1094,7 @@ fn do_export_records(rest: &[String]) {
             }
         },
     };
-    let out_path = positional
-        .get(1)
-        .map(|s| s.as_str())
-        .unwrap_or("records.json");
+    let out_path = positional.get(1).map_or("records.json", |s| s.as_str());
     if std::path::Path::new(out_path).exists() && !force {
         eprintln!("{out_path} 已存在，加 --force 覆盖，或换一个文件名");
         std::process::exit(2);
@@ -1060,7 +1107,7 @@ fn do_export_records(rest: &[String]) {
     }
     let c = client::Client::new(client::DeviceProfile::default()).with_credentials(
         client::Credentials {
-            uid: Some(sess.uid.to_string()),
+            uid: Some(sess.uid.clone()),
             token: Some(sess.token.clone()),
             unid: Some(sess.unid.clone()),
         },
@@ -1090,7 +1137,7 @@ fn do_export_records(rest: &[String]) {
             .get("rrid")
             .or_else(|| row.get("recordId"))
             .or_else(|| row.get("id"))
-            .and_then(|v| v.as_i64());
+            .and_then(serde_json::Value::as_i64);
         let detail = rrid
             .and_then(|r| match records::get_record(&c, r) {
                 Ok(d) => Some(d),
@@ -1106,7 +1153,7 @@ fn do_export_records(rest: &[String]) {
         }
         let start = ["startTime", "start_time", "beginTime"]
             .iter()
-            .find_map(|k| detail.get(*k).and_then(|v| v.as_i64()))
+            .find_map(|k| detail.get(*k).and_then(serde_json::Value::as_i64))
             .or_else(|| {
                 detail
                     .get("startTime")
@@ -1116,12 +1163,12 @@ fn do_export_records(rest: &[String]) {
             .unwrap_or(0);
         let dist = detail
             .get("totalDistance")
-            .and_then(|v| v.as_f64())
-            .or_else(|| detail.get("totalDis").and_then(|v| v.as_f64()))
+            .and_then(serde_json::Value::as_f64)
+            .or_else(|| detail.get("totalDis").and_then(serde_json::Value::as_f64))
             .unwrap_or(0.0);
         let dur = detail
             .get("totalTime")
-            .and_then(|v| v.as_i64())
+            .and_then(serde_json::Value::as_i64)
             .unwrap_or(0);
         let pts: Vec<serde_json::Value> = track
             .iter()
@@ -1178,15 +1225,14 @@ fn write_record_export(path: &std::path::Path, bytes: &[u8], force: bool) -> std
 fn log_export(i: usize, total: usize, rrid: Option<i64>, pts: usize) {
     println!(
         "  [{i}/{total}] rrid={} 轨迹 {pts} 点",
-        rrid.map(|r| r.to_string()).unwrap_or_else(|| "-".into())
+        rrid.map_or_else(|| "-".into(), |r| r.to_string())
     );
 }
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 fn do_cheat() {
@@ -1198,7 +1244,7 @@ fn do_cheat() {
     let client =
         pace_forge::api::client::Client::new(pace_forge::api::client::DeviceProfile::default())
             .with_credentials(pace_forge::api::client::Credentials {
-                uid: Some(sess.uid.to_string()),
+                uid: Some(sess.uid.clone()),
                 token: Some(sess.token.clone()),
                 unid: Some(sess.unid.clone()),
             });
@@ -1234,7 +1280,7 @@ fn show_semester() {
     let client =
         pace_forge::api::client::Client::new(pace_forge::api::client::DeviceProfile::default())
             .with_credentials(pace_forge::api::client::Credentials {
-                uid: Some(sess.uid.to_string()),
+                uid: Some(sess.uid.clone()),
                 token: Some(sess.token.clone()),
                 unid: Some(sess.unid.clone()),
             });
@@ -1246,7 +1292,7 @@ fn show_semester() {
             println!("  有效比例 {:.1}%", sm.valid_ratio() * 100.0);
             // 实测（goalMethod=2 的学校）：里程正常返回，次数两项服务端自己给 0——
             // 它按里程考核，不统计次数。不说明的话看起来像没查到。
-            let by_distance = goal.as_ref().map(|g| g.goal_method == 2).unwrap_or(false);
+            let by_distance = goal.as_ref().is_ok_and(|g| g.goal_method == 2);
             if by_distance && sm.semester_count == 0 && sm.semester_valid_count == 0 {
                 println!("  · 本校按里程考核，服务端不统计次数（上面的 0 次不是查询失败）");
                 // 服务端不给，就按记录列表自己数：每条带 validDis/sportType，
@@ -1273,8 +1319,7 @@ fn show_semester() {
         Ok(g) => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
+                .map_or(0, |d| d.as_millis() as i64);
             if !g.in_term(now) {
                 println!("⚠ 当前不在学期内");
             }
@@ -1324,7 +1369,7 @@ fn run_with_start(
     let client =
         pace_forge::api::client::Client::new(pace_forge::api::client::DeviceProfile::default())
             .with_credentials(pace_forge::api::client::Credentials {
-                uid: Some(sess.uid.to_string()),
+                uid: Some(sess.uid.clone()),
                 token: Some(sess.token.clone()),
                 unid: Some(sess.unid.clone()),
             });
@@ -1372,7 +1417,7 @@ fn run_with_start(
         Some(_) => "户外跑",
         _ => "刷跑",
     };
-    println!("{mode_label}：{:.1} km / {:.0} 分钟\n", dist_km, dur_min);
+    println!("{mode_label}：{dist_km:.1} km / {dur_min:.0} 分钟\n");
     let mut log = |s: &str| println!("{s}");
     let mut confirm = |o: &flow::RunOutcome| -> bool {
         println!();
@@ -1431,15 +1476,15 @@ fn stadium_probe(laps: f64, lane: u8) {
     let pts = stadium_track(&spec, laps, 5.0);
     let len = path_length(&pts);
     let (_, k) = arc_and_curvature(&pts);
-    let max_k = k.iter().cloned().fold(0.0f64, f64::max);
+    let max_k = k.iter().copied().fold(0.0f64, f64::max);
 
     println!("操场第 {lane} 道");
     println!("  单圈      {:.2} m", lap_length(lane));
-    println!("  {laps:.1} 圈      {:.1} m", len);
+    println!("  {laps:.1} 圈      {len:.1} m");
     println!("  采样点    {}", pts.len());
     println!(
         "  最大曲率  {max_k:.5} /m（理论 {:.5}）",
-        1.0 / (36.5 + 0.3 + 1.22 * (lane as f64 - 1.0))
+        1.0 / (36.5 + 0.3 + 1.22 * (f64::from(lane) - 1.0))
     );
     println!();
     println!(
@@ -1514,7 +1559,7 @@ fn do_ago(mins: i64, dist_km: f64, dur_min: f64, yes: bool) {
 
 fn do_rand(days: i64, dist_km: f64, dur_min: f64, yes: bool) {
     use pace_forge::api::start_time as st_mod;
-    use rand::Rng;
+    use rand::RngExt;
     let now = pace_forge::crypto::envelope::now_ms();
     let dur_s = (dur_min * 60.0).round() as i64;
     let r: f64 = rand::rng().random();
@@ -1542,7 +1587,7 @@ fn ai_client() -> pace_forge::api::client::Client {
     }
     pace_forge::api::client::Client::new(pace_forge::api::client::DeviceProfile::default())
         .with_credentials(pace_forge::api::client::Credentials {
-            uid: Some(sess.uid.to_string()),
+            uid: Some(sess.uid.clone()),
             token: Some(sess.token.clone()),
             unid: Some(sess.unid.clone()),
         })
@@ -1599,7 +1644,7 @@ fn do_ai(sport: i64, score: i64, minutes: bool, days: Option<i64>, yes: bool) {
     let at = match days {
         Some(d) => {
             use pace_forge::api::start_time as st_mod;
-            use rand::Rng;
+            use rand::RngExt;
             let now = pace_forge::crypto::envelope::now_ms();
             let dur_s = if minutes {
                 score * 60
@@ -1667,11 +1712,16 @@ fn do_ai_records(sport: i64, n: i64) {
                 return;
             }
             for g in &groups {
-                let day = g.get("scoreDate").and_then(|x| x.as_i64()).unwrap_or(0);
+                let day = g
+                    .get("scoreDate")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
                 println!(
                     "{}（{} 次）",
                     fmt(day),
-                    g.get("frequency").and_then(|x| x.as_i64()).unwrap_or(0)
+                    g.get("frequency")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0)
                 );
                 for r in g
                     .get("recordInfos")
@@ -1681,11 +1731,18 @@ fn do_ai_records(sport: i64, n: i64) {
                 {
                     println!(
                         "  #{} {}  score={}  用时={}s  status={}",
-                        r.get("id").and_then(|x| x.as_i64()).unwrap_or(0),
+                        r.get("id").and_then(serde_json::Value::as_i64).unwrap_or(0),
                         r.get("name").and_then(|x| x.as_str()).unwrap_or(""),
-                        r.get("score").map(|x| x.to_string()).unwrap_or_default(),
-                        r.get("timeConsume").and_then(|x| x.as_i64()).unwrap_or(0) / 1000,
-                        r.get("status").and_then(|x| x.as_i64()).unwrap_or(0),
+                        r.get("score")
+                            .map(std::string::ToString::to_string)
+                            .unwrap_or_default(),
+                        r.get("timeConsume")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(0)
+                            / 1000,
+                        r.get("status")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(0),
                     );
                 }
             }

@@ -17,6 +17,7 @@ use super::consts::SIGN_SALT;
 pub type SignFields = Vec<(String, Option<String>)>;
 
 /// 计算加盐 MD5 签名。
+#[must_use]
 pub fn sign_with_salt(fields: &SignFields, salt: &str) -> String {
     let mut items: Vec<(String, String)> = fields
         .iter()
@@ -45,10 +46,11 @@ pub fn sign_with_salt(fields: &SignFields, salt: &str) -> String {
     let mut hasher = Md5::new();
     hasher.update(canonical.as_bytes());
     hasher.update(salt.as_bytes());
-    format!("{:x}", hasher.finalize())
+    super::hex_lower(&hasher.finalize())
 }
 
 /// 不带盐的原始拼接串（用于排查问题、比对服务端日志）。
+#[must_use]
 pub fn canonical_string(fields: &SignFields) -> String {
     let mut items: Vec<(String, String)> = fields
         .iter()
@@ -73,6 +75,7 @@ pub fn canonical_string(fields: &SignFields) -> String {
 }
 
 /// 请求头签名（`tokenSign`）。
+#[must_use]
 pub fn token_sign(fields: &SignFields) -> String {
     sign_with_salt(fields, SIGN_SALT)
 }
@@ -82,6 +85,7 @@ pub fn token_sign(fields: &SignFields) -> String {
 ///
 /// 和 `canonical_string` 的区别就在排序基准：那边是 `to_lowercase()` 再比，
 /// 这边直接 `a.cmp(b)`。大小写不一致会拼出不同的串。
+#[must_use]
 pub fn original_sign(fields: &SignFields) -> String {
     let mut items: Vec<(String, String)> = fields
         .iter()
@@ -94,14 +98,20 @@ pub fn original_sign(fields: &SignFields) -> String {
         })
         .collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
-    items
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&")
+    let mut canonical = String::new();
+    for (i, (k, v)) in items.iter().enumerate() {
+        if i > 0 {
+            canonical.push('&');
+        }
+        canonical.push_str(k);
+        canonical.push('=');
+        canonical.push_str(v);
+    }
+    canonical
 }
 
 /// 给运动接口的请求字段签名（固定盐）。
+#[must_use]
 pub fn sport_signature(fields: &SignFields) -> String {
     sign_with_salt(fields, SIGN_SALT)
 }

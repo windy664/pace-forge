@@ -1,51 +1,83 @@
-//! 控制台前端静态资源表：骨架页、css 与按序引入的 js，经 `respond_static` 下发。
+#![allow(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "只认小写扩展名是故意的：大写不是本工具导出的格式"
+)]
+#![allow(
+    clippy::doc_markdown,
+    reason = "文档里这些是专有名词和路径，加反引号会把正文切碎"
+)]
+
+//! 控制台前端静态资源表：骨架页、css 与打包后的 js，经 `respond_static` 下发。
+//!
+//! 内容来自 `web/dist`（bun + vite 构建产物，随仓库提交）：源在
+//! `src/web/frontend`，`web/vite.config.js` 负责拼接/压缩/拷贝；CI 重新构建
+//! 并 diff `web/dist`，保证嵌入的产物与源一致。本地没装 bun 也能直接 cargo build。
 
 /// Web 控制台首页骨架。样式与脚本经 `<link>` / `<script src>` 引用
-/// `STATIC_ASSETS` 里的本地静态路由（与骨架外链 unpkg 的 Leaflet 同一模式），
-/// 引用与路由的双向一致性由 `skeleton_asset_references_and_routes_agree` 钉住。
-pub(super) const INDEX_HTML: &str = include_str!("frontend/index.html");
+/// `STATIC_ASSETS` 里的本地静态路由，引用与路由的双向一致性由
+/// `skeleton_asset_references_and_routes_agree` 钉住。
+///
+/// 所有资源都随二进制走，**没有外链**：早先 Leaflet 从 unpkg 拉，校园网或
+/// 浏览器策略一旦拦掉，地图脚本不执行、整页交互跟着静默失效（#86 的现场）
+/// ——即使那次真因是 boot.js 的语法错误，外链本身也是同一类风险。
+pub(super) const INDEX_HTML: &str = include_str!("../../web/dist/index.html");
 
 /// 本地静态资源表 `(路由路径, 内容, Content-Type)`，是前端拆分文件的唯一清单。
 ///
-/// 浏览器按骨架里的引用逐个拉取；js 文件之间的执行顺序由 index.html 骨架里
-/// `<script src>` 的出现顺序决定——顶层 const/let 不提升，generate.js 等
-/// 后面文件的顶层语句直接引用 core.js 的绑定（如 `$('runBtn')`），骨架顺序
-/// 不能乱。本表的行序无关紧要。
-pub(super) const STATIC_ASSETS: &[(&str, &str, &str)] = &[
+/// 内容一律按字节存：png（Leaflet 的默认图标）没法用 `&str`。
+///
+/// 浏览器按骨架里的引用逐个拉取。六个源 js 之间的执行顺序（顶层 const/let
+/// 不提升，后面文件直接引用 core.js 的绑定）由构建侧 `web/vite.config.js`
+/// 的 ORDER 列表保证，拼接产物是单个 `/js/bundle.js`。本表的行序无关紧要。
+pub(super) const STATIC_ASSETS: &[(&str, &[u8], &str)] = &[
     (
-        "/console.css",
-        include_str!("frontend/console.css"),
+        "/assets/console.css",
+        include_str!("../../web/dist/assets/console.css").as_bytes(),
+        "text/css; charset=utf-8",
+    ),
+    // 六个经典 script 由 web/vite.config.js 按骨架顺序拼成单文件；
+    // 顺序约束在构建侧的 ORDER 列表，改顺序要同步改那里。
+    (
+        "/js/bundle.js",
+        include_str!("../../web/dist/js/bundle.js").as_bytes(),
+        "application/javascript; charset=utf-8",
+    ),
+    // Leaflet 1.9.4，BSD-2-Clause，许可证见 vendor/leaflet/LICENSE。
+    // 构建时原样拷贝（不改字节），css 的 url(images/…) 与运行期图标路径都按此路由。
+    (
+        "/vendor/leaflet/leaflet.js",
+        include_bytes!("../../web/dist/vendor/leaflet/leaflet.js"),
+        "application/javascript; charset=utf-8",
+    ),
+    (
+        "/vendor/leaflet/leaflet.css",
+        include_bytes!("../../web/dist/vendor/leaflet/leaflet.css"),
         "text/css; charset=utf-8",
     ),
     (
-        "/js/core.js",
-        include_str!("frontend/js/core.js"),
-        "application/javascript; charset=utf-8",
+        "/vendor/leaflet/images/marker-icon.png",
+        include_bytes!("../../web/dist/vendor/leaflet/images/marker-icon.png"),
+        "image/png",
     ),
     (
-        "/js/generate.js",
-        include_str!("frontend/js/generate.js"),
-        "application/javascript; charset=utf-8",
+        "/vendor/leaflet/images/marker-icon-2x.png",
+        include_bytes!("../../web/dist/vendor/leaflet/images/marker-icon-2x.png"),
+        "image/png",
     ),
     (
-        "/js/map.js",
-        include_str!("frontend/js/map.js"),
-        "application/javascript; charset=utf-8",
+        "/vendor/leaflet/images/marker-shadow.png",
+        include_bytes!("../../web/dist/vendor/leaflet/images/marker-shadow.png"),
+        "image/png",
     ),
     (
-        "/js/draw.js",
-        include_str!("frontend/js/draw.js"),
-        "application/javascript; charset=utf-8",
+        "/vendor/leaflet/images/layers.png",
+        include_bytes!("../../web/dist/vendor/leaflet/images/layers.png"),
+        "image/png",
     ),
     (
-        "/js/records.js",
-        include_str!("frontend/js/records.js"),
-        "application/javascript; charset=utf-8",
-    ),
-    (
-        "/js/boot.js",
-        include_str!("frontend/js/boot.js"),
-        "application/javascript; charset=utf-8",
+        "/vendor/leaflet/images/layers-2x.png",
+        include_bytes!("../../web/dist/vendor/leaflet/images/layers-2x.png"),
+        "image/png",
     ),
 ];
 
@@ -59,8 +91,10 @@ mod tests {
     fn console_js() -> String {
         STATIC_ASSETS
             .iter()
-            .filter(|(p, _, _)| p.ends_with(".js"))
-            .map(|(_, s, _)| *s)
+            // 只拼控制台自己的脚本：vendor 里的 Leaflet 不属于被测代码，
+            // 混进来会让「某段逻辑存在」这类包含断言在库代码里误命中。
+            .filter(|(p, _, _)| p.starts_with("/js/") && p.ends_with(".js"))
+            .map(|(_, s, _)| String::from_utf8_lossy(s).into_owned())
             .collect::<Vec<_>>()
             .concat()
     }
@@ -88,18 +122,88 @@ mod tests {
                 "骨架引用 {p} 没有对应静态路由，浏览器会拿到 404"
             );
         }
+        // vendor 里的图片由 leaflet.css 的 `url(images/…)` 拉取，骨架里不出现；
+        // 其余路由必须被骨架引用，否则是永远不会被拉取的死路由。
+        let from_css = css_referenced_vendor_paths();
+        for p in &from_css {
+            assert!(
+                STATIC_ASSETS.iter().any(|(route, ..)| route == p),
+                "leaflet.css 引用了 {p}，但静态路由表里没有它（图标会 404）"
+            );
+        }
+        // 图标有两个来源：`leaflet.css` 里的 `url(images/…)`（marker-icon.png），
+        // 以及 Leaflet JS 运行时自己拼的 `imagePath + shadowUrl/iconRetinaUrl`
+        // （shadow、marker-icon-2x）——后者在 JS 里只有文件名，静态扫不到。
+        let runtime_icon = |route: &str| route.starts_with("/vendor/leaflet/images/");
+        let referenced_routes = referenced
+            .iter()
+            .map(String::as_str)
+            .chain(from_css.iter().map(String::as_str))
+            .chain(
+                STATIC_ASSETS
+                    .iter()
+                    .map(|(route, ..)| *route)
+                    .filter(|route| runtime_icon(route)),
+            );
+        let referenced_routes: Vec<&str> = referenced_routes.collect();
         for (route, ..) in STATIC_ASSETS {
             assert!(
-                referenced.iter().any(|p| p == route),
+                referenced_routes.contains(route),
                 "静态路由 {route} 骨架里没有引用，是永远不会被拉取的死路由"
             );
         }
-        // 数量也要相等：同一资源重复引用会掩盖另一条路由的缺失
-        assert_eq!(
-            referenced.len(),
-            STATIC_ASSETS.len(),
-            "骨架引用数与路由表条目数不一致"
+    }
+
+    /// 骨架里不能再出现外链。
+    ///
+    /// 早先 Leaflet 走 unpkg：脚本被拦或不稳时，地图不初始化、后续交互跟着
+    /// 静默失效（#86 的现场，虽然那次真因是 boot.js 的语法错误）。前端资源
+    /// 全部随二进制走，这条钉住「没人再把外链加回来」。
+    #[test]
+    fn skeleton_has_no_external_references() {
+        for needle in ["src=\"http", "href=\"http", "url(http"] {
+            assert!(!INDEX_HTML.contains(needle), "骨架里还有外链: {needle}");
+        }
+    }
+
+    /// 骨架里不能有内联脚本：CSP 是 `script-src 'self'`，内联 `<script>` 会
+    /// 被浏览器拦掉——不报错、不执行，只留一条 console 违规记录，最难发现。
+    /// 需要页面加载即执行的逻辑一律进 bundle。
+    #[test]
+    fn skeleton_has_no_inline_script() {
+        assert!(
+            !INDEX_HTML.contains("<script>"),
+            "骨架里有内联 <script>，会被 CSP 拦掉"
         );
+    }
+
+    /// 骨架里的 `<div>` / `</div>` 必须配平；多一个闭合标签会让 `#app` 提前结束。
+    #[test]
+    fn skeleton_div_tags_are_balanced() {
+        let opens = INDEX_HTML.matches("<div").count();
+        let closes = INDEX_HTML.matches("</div>").count();
+        assert_eq!(
+            opens, closes,
+            "骨架里 <div> 与 </div> 数量不一致（{opens} vs {closes}），#app 会提前闭合"
+        );
+    }
+
+    /// `leaflet.css` 里 `url(images/…)` 的相对路径，换算成静态路由。
+    fn css_referenced_vendor_paths() -> Vec<String> {
+        let css = STATIC_ASSETS
+            .iter()
+            .find(|(p, ..)| *p == "/vendor/leaflet/leaflet.css")
+            .map(|(_, body, _)| String::from_utf8_lossy(body).into_owned())
+            .expect("leaflet.css 必须在静态资源表里");
+        let mut out = Vec::new();
+        let mut rest = css.as_str();
+        while let Some(i) = rest.find("url(images/") {
+            let start = i + "url(".len();
+            let end = rest[start..].find(')').expect("url() 缺右括号");
+            out.push(format!("/vendor/leaflet/{}", &rest[start..start + end]));
+            rest = &rest[start + end..];
+        }
+        out
     }
 
     /// 与前端 esc() 同一套实体表的镜像，用来跑注射样例回归：

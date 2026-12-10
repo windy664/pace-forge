@@ -1,3 +1,12 @@
+#![allow(
+    clippy::format_push_string,
+    reason = "逐段拼接是为了与真机报文逐字节对齐，换行和分隔由后续片段决定"
+)]
+#![allow(
+    clippy::needless_pass_by_value,
+    reason = "参数按值收是接口约定（axum 提取器 / marker 语义），改引用会引入不必要的生命周期"
+)]
+
 //! HTTP 小工具：URL 解码、读请求体、查询参数、JSON 与静态资源响应。
 
 use crate::error::{Error, ErrorKind};
@@ -19,15 +28,12 @@ pub(super) fn url_decode(s: &str) -> String {
                         _ => None,
                     }
                 };
-                match (hex(b[i + 1]), hex(b[i + 2])) {
-                    (Some(a), Some(c)) => {
-                        out.push(a * 16 + c);
-                        i += 3;
-                    }
-                    _ => {
-                        out.push(b[i]);
-                        i += 1;
-                    }
+                if let (Some(a), Some(c)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                    out.push(a * 16 + c);
+                    i += 3;
+                } else {
+                    out.push(b[i]);
+                    i += 1;
                 }
             }
             b'+' => {
@@ -90,7 +96,10 @@ pub(super) fn respond_json(
     let s = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
     let resp = Response::from_string(s)
         .with_status_code(status)
-        .with_header(header("Content-Type", "application/json; charset=utf-8"));
+        .with_header(header("Content-Type", "application/json; charset=utf-8"))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
+        .with_header(header("X-Frame-Options", "DENY"))
+        .with_header(header("Referrer-Policy", "no-referrer"));
     request.respond(resp).map_err(ErrorKind::Storage)
 }
 
@@ -100,7 +109,7 @@ pub(super) fn percent_encode(s: &str) -> String {
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
+                out.push(b as char);
             }
             _ => out.push_str(&format!("%{b:02X}")),
         }
@@ -152,12 +161,24 @@ pub(super) fn json_err_code(
 
 pub(super) fn respond_static(
     request: tiny_http::Request,
-    body: &str,
+    body: &[u8],
     content_type: &str,
 ) -> Result<(), Error> {
-    let resp = Response::from_string(body)
+    // 按字节回：前端资源里有 png（Leaflet 默认图标），&str 装不下。
+    let resp = Response::from_data(body.to_vec())
         .with_header(header("Content-Type", content_type))
         .with_header(header("Referrer-Policy", "no-referrer"))
+        // 三类头都不额外依赖：nosniff 挡「把 txt 当脚本解析」，DENY 挡被
+        // 第三方页面 iframe 套起来点按钮，CSP 把脚本/样式/连接限制在本机
+        // ——唯一放行的是地图瓦片（高德）与 data: 图片。
+        .with_header(header("X-Content-Type-Options", "nosniff"))
+        .with_header(header("X-Frame-Options", "DENY"))
+        .with_header(header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             img-src 'self' data: blob: https://*.is.autonavi.com; connect-src 'self'; \
+             font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        ))
         // 不设这个头，浏览器会一直用缓存的旧页面：改了按钮逻辑用户也看不到，
         // 点了还是旧行为（表现为「退出键没反应」）。
         .with_header(header(

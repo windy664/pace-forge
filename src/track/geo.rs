@@ -1,3 +1,8 @@
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+
 //! 平面几何与地理计算。
 //!
 //! 校园尺度（几公里内）用等距圆柱投影足够精确，误差在厘米级，
@@ -7,26 +12,30 @@
 pub const M_PER_DEG_LAT: f64 = 111_320.0;
 
 /// 一度经度对应的米数（随纬度收缩）。
-/// 每度纬度对应多少米（约 111_320，随纬度变化很小）。
+/// 每度纬度对应多少米（约 `111_320，随纬度变化很小`）。
+#[must_use]
 pub fn m_per_deg_lat(_lat: f64) -> f64 {
     111_320.0
 }
 
 /// 该纬度上经度差 1° 对应的东西向米数。
+#[must_use]
 pub fn m_per_deg_lng(lat: f64) -> f64 {
     M_PER_DEG_LAT * lat.to_radians().cos().abs().max(0.1)
 }
 
 /// 两点间距离（米）。
+#[must_use]
 pub fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
     let (lat1, lon1) = a;
     let (lat2, lon2) = b;
     let dy = (lat2 - lat1) * M_PER_DEG_LAT;
-    let dx = (lon2 - lon1) * m_per_deg_lng((lat1 + lat2) / 2.0);
+    let dx = (lon2 - lon1) * m_per_deg_lng(f64::midpoint(lat1, lat2));
     (dx * dx + dy * dy).sqrt()
 }
 
 /// 折线总长（米）。
+#[must_use]
 pub fn path_length(points: &[(f64, f64)]) -> f64 {
     points.windows(2).map(|w| distance(w[0], w[1])).sum()
 }
@@ -34,6 +43,7 @@ pub fn path_length(points: &[(f64, f64)]) -> f64 {
 /// 沿折线等距取点，返回 `n` 个点（含起点，不含终点）。
 ///
 /// 用于把「少量拐点」展开成「密集轨迹点」。
+#[must_use]
 pub fn sample_along(path: &[(f64, f64)], n: usize) -> Vec<(f64, f64)> {
     if path.len() < 2 || n == 0 {
         return Vec::new();
@@ -79,6 +89,7 @@ pub fn sample_along(path: &[(f64, f64)], n: usize) -> Vec<(f64, f64)> {
 /// 服务端只判「最低里程 + 点位按顺序经过」，2 km 跑成 1.7 km 或 2.3 km 都照收。
 /// 为了把 2000.0 m 凑成 2000.0 m 而去缩放/绕圈，反而会把轨迹拧成不自然的形状，
 /// 甚至绕到楼里去。所以留 15% 的口子，最多 300 m。
+#[must_use]
 pub fn length_tolerance(target_m: f64) -> f64 {
     (target_m * 0.15).clamp(60.0, 300.0)
 }
@@ -152,6 +163,7 @@ pub fn nudge_to(points: &mut [(f64, f64)], index: usize, target: (f64, f64), spr
 }
 
 /// 在折线上找离 `target` 最近的下标。
+#[must_use]
 pub fn nearest_index(points: &[(f64, f64)], target: (f64, f64)) -> usize {
     let mut best = 0usize;
     let mut best_d = f64::INFINITY;
@@ -227,7 +239,9 @@ mod tests {
 
     #[test]
     fn nudge_moves_neighborhood_smoothly() {
-        let mut pts: Vec<(f64, f64)> = (0..20).map(|i| (30.5, 104.0 + i as f64 * 1e-4)).collect();
+        let mut pts: Vec<(f64, f64)> = (0..20)
+            .map(|i| (30.5, 104.0 + f64::from(i) * 1e-4))
+            .collect();
         let before = pts[10];
         let target = (30.50005, 104.0015);
         nudge_to(&mut pts, 10, target, 4);

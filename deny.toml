@@ -2,9 +2,9 @@
 # 其余只警告——报文逐字节敏感的项目，依赖升级必须人工过，不能让工具自动改 lock。
 # 升依赖的流程：dependabot 提 PR → CI 这里过 → 人工 `cargo test --locked` → 合。
 
-# 把可选 feature（GUI 的 eframe/egui）也算进依赖图，默认不编译也要巡检。
+# 只审发布实际编进去的东西：release 不带额外 feature，所以这里也不看 all-features。
 [graph]
-all-features = false  # 只审发布实际编进去的东西：GUI 是 optional，release 不带 --features
+all-features = false
 
 # cargo-deny 0.22 起通告默认全部报错（含 yanked）；要放行某条在这里列 ID。
 [advisories]

@@ -1,3 +1,16 @@
+#![allow(
+    clippy::assert_is_empty,
+    reason = "断言统一写成 assert_eq! 形态，与相邻的长度断言保持一致"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "i64/usize 互转只发生在时间戳与下标，值域小于 2^31"
+)]
+#![allow(
+    clippy::needless_pass_by_value,
+    reason = "参数按值收是接口约定（axum 提取器 / marker 语义），改引用会引入不必要的生命周期"
+)]
+
 //! 历史记录查询。
 //!
 //! - 列表：`POST /api/v70230/runnings/records` `{pageNum, pageSize, sid, type}`
@@ -127,7 +140,7 @@ pub fn normalize_record(r: &mut Value) {
     // 两个字段服务端都不给，于是每条都显示「未达标」。
     // 这里额外补一个 completed，任何视图只读它就不会再猜错。
     if obj.get("completed").is_none()
-        && let Some(c) = obj.get("complete").and_then(|v| v.as_bool())
+        && let Some(c) = obj.get("complete").and_then(serde_json::Value::as_bool)
     {
         add.push(("completed".into(), json!(c)));
     }
@@ -148,6 +161,7 @@ pub fn normalize_record(r: &mut Value) {
 /// 日上限从来没有真正拦过任何一次提交（实测当天已跑 2262m，日志仍报「今日已跑 0m」）。
 ///
 /// 两处读同一份数据的地方统一走这里，免得再各写各的。
+#[must_use]
 pub fn records_of(v: &Value) -> Vec<Value> {
     match v.as_array() {
         Some(a) => a.clone(),
@@ -161,6 +175,7 @@ pub fn records_of(v: &Value) -> Vec<Value> {
 
 /// 列表响应归一化：兼容 `{records:[]}` / `{list:[]}` / 直接数组三种形态，
 /// 统一成 `{records:[...], total, page, size}`，并逐条补标准字段。
+#[must_use]
 pub fn normalize_list(data: Value, page: u32, size: u32) -> Value {
     let rows: Vec<Value> = match &data {
         Value::Array(a) => a.clone(),
@@ -174,7 +189,7 @@ pub fn normalize_list(data: Value, page: u32, size: u32) -> Value {
         Value::Object(o) => o
             .get("total")
             .or_else(|| o.get("totalCount"))
-            .and_then(|v| v.as_i64())
+            .and_then(serde_json::Value::as_i64)
             .unwrap_or(rows.len() as i64),
         _ => rows.len() as i64,
     };
@@ -187,6 +202,11 @@ pub fn normalize_list(data: Value, page: u32, size: u32) -> Value {
 }
 
 /// 分页拉取跑步记录列表。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn list_records(
     client: &Client,
     page_num: u32,
@@ -209,6 +229,11 @@ pub fn list_records(
 }
 
 /// 拉取单条记录详情（含服务端给的原始字段）。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn get_record(client: &Client, rrid: i64) -> Result<Value, Error> {
     let raw = client.request(
         "POST",
@@ -226,6 +251,11 @@ pub fn get_record(client: &Client, rrid: i64) -> Result<Value, Error> {
 }
 
 /// 打卡日历（含每月出勤标记）。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn calendar(client: &Client, year: i32, month: i32) -> Result<Value, Error> {
     let raw = client.request(
         "POST",
@@ -294,7 +324,7 @@ mod tests {
     #[test]
     fn normalizes_meters_from_total_dis() {
         // 服务端真实字段：totalDis（米）
-        let mut r = json!({"rrid": 1790000000001i64, "totalDis": 2000, "totalTime": 720,
+        let mut r = json!({"rrid": 1_790_000_000_001i64, "totalDis": 2000, "totalTime": 720,
                            "validDis": 1850, "validTime": 700, "avgStepFreq": 168});
         normalize_record(&mut r);
         assert_eq!(r["totalDistance"], json!(2000), "米不需要换算");
@@ -303,7 +333,7 @@ mod tests {
         assert_eq!(r["validTime"], json!(700));
         // 原始字段必须还在，别把详情页依赖的字段删了
         assert_eq!(r["totalDis"], json!(2000));
-        assert_eq!(r["rrid"], json!(1790000000001i64));
+        assert_eq!(r["rrid"], json!(1_790_000_000_001i64));
     }
 
     #[test]

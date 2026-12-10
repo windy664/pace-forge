@@ -1,3 +1,8 @@
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+
 //! AI 运动（与跑步完全独立的另一套接口）。
 //!
 //! 协议依据 neko（NekoSportsWorldTool，7.3.70 实测）：
@@ -55,6 +60,11 @@ pub struct SportInfo {
 }
 
 /// 拉项目列表。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn fetch_list(client: &Client) -> Result<Vec<AiSport>, Error> {
     let raw = client.request(
         "GET",
@@ -68,22 +78,23 @@ pub fn fetch_list(client: &Client) -> Result<Vec<AiSport>, Error> {
         .and_then(|x| x.as_array())
         .cloned()
         .unwrap_or_default();
-    Ok(arr
-        .iter()
-        .filter_map(|it| {
-            Some(AiSport {
-                id: it.get("id")?.as_i64()?,
-                name: it
-                    .get("name")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            })
-        })
-        .collect())
+    let mut sports = Vec::new();
+    for it in &arr {
+        let Some(id) = it.get("id").and_then(Value::as_i64) else {
+            continue;
+        };
+        let name = it
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        sports.push(AiSport { id, name });
+    }
+    Ok(sports)
 }
 
 /// 查项目详情；失败按计次类处理（与 neko 一致）。
+#[must_use]
 pub fn fetch_info(client: &Client, sport_id: i64) -> SportInfo {
     let path = format!(
         "{}{}?sportId={sport_id}",
@@ -95,7 +106,7 @@ pub fn fetch_info(client: &Client, sport_id: i64) -> SportInfo {
         .ok()
         .and_then(|raw| expect_ok(&raw).ok())
         .map(|v| data_field(&v))
-        .and_then(|d| d.get("type").and_then(|x| x.as_i64()))
+        .and_then(|d| d.get("type").and_then(serde_json::Value::as_i64))
         .unwrap_or(1);
     SportInfo { sport_type }
 }
@@ -104,6 +115,7 @@ pub fn fetch_info(client: &Client, sport_id: i64) -> SportInfo {
 ///
 /// `jitter` 取 [0.9, 1.1] 的随机系数（±10%）；`at` 为指定补签时刻，
 /// `None` 时 scoreDate = now - timeConsume（刚练完）。
+#[must_use]
 pub fn record_fields(
     info_type: i64,
     mode: AiMode,
@@ -152,6 +164,7 @@ pub fn record_fields(
         format!("{consume:.1}")
     };
     let score_date = at.unwrap_or(now_ms - time_consume);
+    // 键名与厂商报文逐字一致（协议事实，见 THIRD-PARTY.md「其它」）。
     json!({
         "sportId": sport_id,
         "type": body_type,
@@ -166,13 +179,18 @@ pub fn record_fields(
 }
 
 /// 提交一条 AI 运动记录。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn upload(
     client: &Client,
     sport_id: i64,
     mode: AiMode,
     at: Option<i64>,
 ) -> Result<Value, Error> {
-    use rand::Rng;
+    use rand::RngExt;
     let info = fetch_info(client, sport_id);
     let now = crate::crypto::envelope::now_ms();
     let jitter = 0.9 + rand::rng().random::<f64>() * 0.2;
@@ -186,6 +204,11 @@ pub fn upload(
 }
 
 /// 拉某项目的记录（按天分组），返回 data 原样供 CLI 展示。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn fetch_records(client: &Client, sport_id: i64, page_size: i64) -> Result<Value, Error> {
     let path = format!(
         "{}{}?sportId={sport_id}&pageSize={page_size}&pageNum=1",

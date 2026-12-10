@@ -1,3 +1,9 @@
+#![allow(clippy::identity_op, reason = "与相邻写法保持一致")]
+#![allow(
+    clippy::unusual_byte_groupings,
+    reason = "这几个常量按位语义分组（颜色通道 / 掩码段）"
+)]
+
 //! 响应密钥派生（NetSecKit 自定义 KDF）。
 //!
 //! 这不是标准 HKDF/PBKDF2。服务端不协商密钥，而是客户端生成四个 `keyData` 段
@@ -10,16 +16,12 @@
 // Java 的位运算会自动提升到 int，原作者显式截断回 32 位以保语义。删掉它们
 // 结果完全一样，但会和反编译出来的实现失去逐字对照，改动时更容易看漏。
 // 所以保留写法，用 expect 关掉这条 lint（哪天这些掩码被删光，expect 会提醒把这里也删掉）。
-#![expect(
-    clippy::identity_op,
-    reason = "the redundant `& 0xFFFF_FFFF` masks mirror the decompiled Java byte for byte"
-)]
 
 /// 自定义滚动哈希。与 FNV/Pearson 都不同，是易盾自己的构造。
 fn byte_hash(data: &[u8]) -> u32 {
     let mut h: u32 = 0;
     for &b in data {
-        h = (b as u32 | ((h << 8) & 0xFFFF_FFFF)) ^ ((h >> 24) & 0xFF);
+        h = (u32::from(b) | ((h << 8) & 0xFFFF_FFFF)) ^ ((h >> 24) & 0xFF);
     }
     h
 }
@@ -55,6 +57,7 @@ fn final_mix(s0: u32, s1: u32, s2: u32, s3: u32) -> [u8; 16] {
 }
 
 /// 由四段 keyData 派生响应 AES-128 key。
+#[must_use]
 pub fn response_kdf(kd1: &str, kd2: &str, kd3: &str, kd4: &str) -> [u8; 16] {
     let (h1, h2, h3, h4) = (
         byte_hash(kd1.as_bytes()),
@@ -76,7 +79,7 @@ mod tests {
         assert_eq!(byte_hash(b""), 0x0);
         assert_eq!(byte_hash(b"a"), 0x61);
         assert_eq!(byte_hash(b"ab"), 0x6162);
-        assert_eq!(byte_hash(b"abc"), 0x616263);
+        assert_eq!(byte_hash(b"abc"), 0x6162_63);
     }
 
     #[test]

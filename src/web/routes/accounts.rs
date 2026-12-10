@@ -1,3 +1,12 @@
+#![allow(
+    clippy::needless_pass_by_value,
+    reason = "参数按值收是接口约定（axum 提取器 / marker 语义），改引用会引入不必要的生命周期"
+)]
+#![allow(
+    clippy::too_many_lines,
+    reason = "这些是平铺的数据表、注册表或测试夹具，按行数切开反而看不出全貌"
+)]
+
 //! `/api/accounts*`：账号簿的增删、切换、启停、登录与批量操作。
 
 use crate::api::client::{Client, DeviceProfile};
@@ -367,10 +376,9 @@ pub(crate) fn handle_batch(
         // 静默窗口
         let since = {
             let st = lock_state(&state);
-            st.book
-                .get(id)
-                .map(|a| a.since_submit_sec(crate::crypto::envelope::now_ms()))
-                .unwrap_or(i64::MAX)
+            st.book.get(id).map_or(i64::MAX, |a| {
+                a.since_submit_sec(crate::crypto::envelope::now_ms())
+            })
         };
         if !dry && since < crate::api::flow::SILENCE_SEC {
             results.push(json!({
@@ -380,7 +388,41 @@ pub(crate) fn handle_batch(
             continue;
         }
 
+        // 中心点必须逐个账号自己解，不能用 `RunParams::default()` 的兜底值。
+        //
+        // 那条兜底是 (30.5, 104.0)（成都）。批量的请求体里根本没有坐标时，
+        // 五个湖南的打卡点会围着成都绕一圈，规划器报「最短闭环 2109751m」
+        // （issue #85）——用户看到的是「目标 3000m 装不下」，完全联想不到
+        // 锚点在 900 公里外。这里和单跑 `handle_run` 同一套规则：请求里给了
+        // 坐标就用它，没给就按该校围栏反推；反推不出来就明确报错，别硬算。
+        let (clat, clng) = match plan.center() {
+            Some((la, ln)) => {
+                match crate::web::routes::run::input_to_bd09(la, ln, plan.coord_sys()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        results.push(json!({"id": id, "ok": false, "error": e.to_string()}));
+                        continue;
+                    }
+                }
+            }
+            None => match crate::api::fence::fetch_center(&client) {
+                Ok(c) => c,
+                Err(e) => {
+                    results.push(json!({
+                        "id": id, "ok": false,
+                        "error": format!(
+                            "拿不到该校的围栏中心点：{e}\n批量跑必须知道往哪儿规划——\
+                    在「中心点」里点地图选点（或填经纬度）后重试；学校没配围栏时只能在表单里给坐标"
+                        )
+                    }));
+                    continue;
+                }
+            },
+        };
+
         let p = crate::api::flow::RunParams {
+            center_lat: clat,
+            center_lng: clng,
             distance_m: distance_km * 1000.0,
             duration_sec: crate::number::round_to_i64(duration_min * 60.0).unwrap_or(0),
             sport_type,
@@ -389,6 +431,11 @@ pub(crate) fn handle_batch(
             start_at_ms,
             alt_range: plan.alt_range(),
             prefer_stadium: plan.prefer_stadium(),
+            stadium_order: if plan.stadium_spatial_order() {
+                crate::api::flow::StadiumOrder::Spatial
+            } else {
+                crate::api::flow::StadiumOrder::Service
+            },
             prefer_roads: plan.prefer_roads(),
             ..Default::default()
         };

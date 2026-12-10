@@ -1,11 +1,13 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "集成测试里的断言与夹具，失败就该 panic"
+)]
+
 //! `pace-forge crosscheck` 的命令行回归：本地日切、时区提示和原始行号。
 
 // Integration tests panic on purpose; the workspace lints deny that only in production code.
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "assertions in tests"
-)]
 
 use std::{fs, process::Command};
 

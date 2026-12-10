@@ -34,7 +34,7 @@ pub(crate) struct DeviceForm {
     /// 机型 code，空表示清掉当前账号的自定义机型。
     #[serde(deserialize_with = "super::opt_string")]
     pub(crate) model: Option<String>,
-    /// 平台代号：内置表查不到 SoC 时用来记一条用户级映射。
+    /// 平台代号：内置表查不到 `SoC` 时用来记一条用户级映射。
     #[serde(deserialize_with = "super::opt_string")]
     pub(crate) platform: Option<String>,
 }

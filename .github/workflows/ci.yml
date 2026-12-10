@@ -9,27 +9,85 @@ on:
 env:
   CARGO_INCREMENTAL: '0'
 
+# CI 只读仓库；发布写权限只在 release.yml 的 publish job 里开。
+permissions:
+  contents: read
+
+# 连推 main / 连更新 PR 时取消旧 run，不排队烧分钟（与 release.yml 对称）。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  # 前端构建门（#86，@AptS-1547 建议的 nodejs 生态）：bun + vite 重新构建，
+  # 并钉住「提交的 web/dist == 源构建产物」。dist 随仓库提交是为了让没装
+  # bun 的人也能 cargo build（include_bytes! 嵌入）；一致性由这条门保证。
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.3
+      - name: 缓存 bun 安装目录
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
+      - name: Install（frozen lockfile）
+        working-directory: web
+        run: bun install --frozen-lockfile
+      - name: Build（vite；esbuild 解析兼作语法门）
+        working-directory: web
+        run: bun run build
+      - name: 提交的 dist 必须等于新鲜构建
+        run: |
+          git diff --exit-code -- web/dist
+          test -z "$(git ls-files --others --exclude-standard web/dist)"
+
   secrets:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
       - name: 凭证与个人信息扫描
         run: python3 tools/check_secrets.py
+      # 发布链脚本（package_release / verify_release / check_secrets）是
+      # release.yml 的承重墙，改语法改炸了会在发版时才暴露；编译门提前到 CI。
+      - name: 发布链脚本编译门
+        run: python3 -m py_compile tools/check_secrets.py tools/package_release.py tools/verify_release.py
+      # 扫描器本来就有自测（tools/test_check_secrets.py），但从未进 CI；接上。
+      - name: 凭证扫描器自测
+        run: python3 -m unittest discover -s tools -p "test_*.py" -v
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      # 前端脚本没有编译期检查，`node --check` 是唯一能在合并前抓住语法错误的门。
+      # 代价是一次真实的翻车：boot.js 里一个多余的 `{` 让整个文件解析失败，
+      # 控制台所有按钮静默失灵（#86），而 CI 当时只看 Rust。
+      - name: 前端脚本语法（node --check）
+        run: |
+          set -e
+          for f in src/web/frontend/js/*.js; do
+            node --check "$f"
+          done
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: cargo test
-        run: cargo test --locked --lib
-      - name: 不变量 —— 报文分桶必须等于 sim 分桶
-        run: cargo test --locked --lib single_source -- --nocapture
+      # --workspace, not --lib: the byte-level golden payload, the CLI exit
+      # codes and the crosscheck report are all integration tests under
+      # tests/. Running only --lib left the strongest regression guard out of
+      # the gate (the golden fixture is what makes "this was a move, not a
+      # rewrite" checkable).
+      - name: cargo test（含 tests/ 下的集成测试）
+        run: cargo test --locked --workspace
 
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       # 工具链由仓库根的 rust-toolchain.toml 钉死（rustup 代理会读它），
@@ -50,8 +108,9 @@ jobs:
   # 配置见 deny.toml。dependabot 的 PR 必须过这一关再人工核。
   deny:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check

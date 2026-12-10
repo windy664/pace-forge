@@ -1,3 +1,8 @@
+#![allow(
+    clippy::assert_is_empty,
+    reason = "断言统一写成 assert_eq! 形态，与相邻的长度断言保持一致"
+)]
+
 //! 网页控制台的请求体契约：每个业务域一个子模块，字段名与前端发来的 JSON 一一对应。
 //!
 //! 为什么字段全用 `Option<T>` + 宽松反序列化：拆 `/api/*` 处理器之前，取值写法是
@@ -176,6 +181,15 @@ mod tests {
         assert_eq!(f.expect_uid(), None);
     }
 
+    #[test]
+    fn spatial_stadium_mode_is_explicit() {
+        let spatial = PlanForm::parse(&json!({ "mode": "stadium_spatial" }));
+        assert!(spatial.prefer_stadium());
+        assert!(spatial.stadium_spatial_order());
+        let ordinary = PlanForm::parse(&json!({ "mode": "stadium" }));
+        assert!(ordinary.prefer_stadium());
+        assert!(!ordinary.stadium_spatial_order());
+    }
     /// 空对象：所有默认值与拆分前逐项相同。
     #[test]
     fn plan_form_defaults_match() {

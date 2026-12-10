@@ -4,19 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>运动世界校园 · 记录看板</title>
-<script>
-(() => {
-  // 去掉旧书签里的口令参数，避免页面继续携带它。
-  const url = new URL(location.href);
-  if (url.searchParams.has('token')) {
-    url.searchParams.delete('token');
-    try { history.replaceState(null, '', url.href); }
-    catch (_) { location.replace(url.href); }
-  }
-})();
-</script>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<link rel="stylesheet" href="/vendor/leaflet/leaflet.css">
 <link rel="stylesheet" href="/console.css">
 </head>
 <body>
@@ -104,7 +92,6 @@
     </div>
     <div id="egMsg" class="msg"></div>
   </div>
-  </div>
 
   <div class="panel" id="semPanel">
     <h2>记分跑 · 学期进度</h2>
@@ -121,7 +108,8 @@
       <label>路线<select id="rMode">
         <option value="free">自动规划（算法生成）</option>
         <option value="draw">手绘轨迹（自己画）</option>
-        <option value="stadium">操场绕圈（算法生成）</option>
+        <option value="stadium">操场绕圈（按点位编号）</option>
+        <option value="stadium_spatial">操场绕圈（按空间顺序）</option>
       </select></label>
       <label id="laneWrap" style="display:none">道次<select id="rLane">
         <option>1</option><option>2</option><option>3</option><option>4</option>
@@ -239,8 +227,7 @@
   </div>
 </div>
 
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script src="/vendor/leaflet/leaflet.js"></script>
 <!-- 本地脚本按拆分文件顺序引入；顺序即原单文件的分节顺序，顶层
      const/let 不提升，后面的文件直接引用 core.js 的绑定，不能乱。 -->
 <script src="/js/core.js"></script>

@@ -1,3 +1,23 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "集成测试里的断言与夹具，失败就该 panic"
+)]
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "浮点取整与窄化发生在坐标、像素和桶下标上，输入已由 1e4 级尺寸与 ±180° 坐标界定"
+)]
+#![allow(clippy::ignore_without_reason, reason = "该测试需要真实数据，默认不跑")]
+#![allow(
+    clippy::items_after_statements,
+    reason = "局部 use 只服务于紧邻的几行，提到顶部会让可信范围变大"
+)]
+#![allow(
+    clippy::many_single_char_names,
+    reason = "这里就是数学公式，单字母是行内记号"
+)]
+
 //! 真实网络下的路网来源探测（默认不跑，避免 CI 依赖外网）。
 //!
 //!     cargo test --test live_roadnet -- --ignored --nocapture
@@ -5,7 +25,7 @@
 //! 三段：
 //! 1. Overpass（竞速）
 //! 2. 高德瓦片（tileroad 的整条链路）
-//! 3. 单张瓦片的裸请求（复刻 fetch_tile 的 URL/UA/Referer，看清是「网络不通」
+//! 3. 单张瓦片的裸请求（复刻 `fetch_tile` 的 URL/UA/Referer，看清是「网络不通」
 //!    还是「内容过短/空白瓦片」）
 
 use std::time::Instant;
@@ -13,7 +33,7 @@ use std::time::Instant;
 fn probe_tile_raw(lat: f64, lng: f64) {
     // 与 track/tileroad.rs 里的 ZOOM 保持一致
     let zoom: u32 = 17;
-    let n = (1u32 << zoom) as f64;
+    let n = f64::from(1u32 << zoom);
     let x = ((lng + 180.0) / 360.0 * n).floor() as i32;
     let r = lat.to_radians();
     let y =

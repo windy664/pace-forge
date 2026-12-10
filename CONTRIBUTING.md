@@ -30,7 +30,13 @@
 ## 环境
 
 - Rust stable；`cargo test --lib` 不需要网络。
-- 涉及 `src/web/index.html` 的改动：内联 JS 过一遍 `node --check`；凡是上游可控的文本（点位名、围栏名、报错原文）一律走 `esc()`，数值字段原样。
+- 控制台前端源在 `src/web/frontend`（经典 script，六个 js 按骨架顺序共享全局
+  词法作用域）。构建走 bun + vite：`cd web && bun install --frozen-lockfile &&
+  bun run build`，产物在 `web/dist`，**随仓库提交**，cargo 用 `include_bytes!`
+  嵌入——所以没装 bun 也能直接 `cargo build`。改了前端源就要重新构建并把
+  `web/dist` 一起提交；CI 会重新构建并 diff `web/dist`，不一致直接红。
+- 涉及前端 js 的改动：`node --check` 过一遍（构建里 esbuild 也会解析当语法门）；
+  凡是上游可控的文本（点位名、围栏名、报错原文）一律走 `esc()`，数值字段原样。
 
 ## 不会 Rust 也能帮上
 

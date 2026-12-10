@@ -48,14 +48,11 @@ jobs:
     needs: version
     strategy:
       fail-fast: false
+      # PR 阶段只跑 linux 单平台（CI 已覆盖语法/测试/许可）；main 与 tag 保留
+      # 全矩阵（main 全矩阵曾抓住 Windows CRLF 导致的 release 红，不能砍）。
+      # matrix 上下文不允许出现在 job 级 if，故用 github 上下文动态选矩阵。
       matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            platform: windows-x86_64
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            platform: linux-x86_64
+        include: ${{ fromJson(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-musl","platform":"linux-x86_64"}]' || '[{"os":"windows-latest","target":"x86_64-pc-windows-msvc","platform":"windows-x86_64"},{"os":"ubuntu-latest","target":"x86_64-unknown-linux-musl","platform":"linux-x86_64"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -88,8 +85,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.target }}-${{ env.RUST_TOOLCHAIN }}
-      - name: Run library tests
-        run: cargo test --locked --lib --target $env:BUILD_TARGET
+      # 发布二进制嵌入的是新鲜构建的前端产物（与 CI frontend 门同一套 bun/vite）。
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.3
+      - name: Build console frontend
+        shell: bash
+        run: |
+          cd web
+          bun install --frozen-lockfile
+          bun run build
+      # Windows 是主用户平台（#86）：集成测试（golden / CLI 退出码 / crosscheck）
+      # 不能只在 Linux 跑。网络探针测试带 #[ignore]，--workspace 离线安全。
+      - name: Run workspace tests
+        run: cargo test --locked --workspace --target $env:BUILD_TARGET
       - name: Build release binary
         run: cargo build --locked --release --target $env:BUILD_TARGET
       - name: Check Linux static linkage
@@ -127,6 +136,9 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      # provenance attestation 需要 OIDC 与 attestations 写权限。
+      id-token: write
+      attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -143,6 +155,12 @@ jobs:
           pattern: pace-forge-*-${{ github.sha }}
           merge-multiple: true
           path: dist
+      # 供应链出处证明：把「资产由本仓库本 workflow 本 sha 构建」签进 attestation，
+      # 用户可用 gh attestation verify 校验下载包未被中途替换。
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
       - name: Verify all packages and publish release
         run: |
           $archives = @(Get-ChildItem dist -File | Where-Object { $_.Name -match '\.(zip|tar\.gz)$' } | Sort-Object Name)

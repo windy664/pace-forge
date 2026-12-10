@@ -1,3 +1,8 @@
+#![allow(
+    clippy::needless_pass_by_value,
+    reason = "参数按值收是接口约定（axum 提取器 / marker 语义），改引用会引入不必要的生命周期"
+)]
+
 //! `/api/login`：账号登录并进入会话。
 
 use crate::api::client::{Client, DeviceProfile};

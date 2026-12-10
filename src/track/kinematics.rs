@@ -1,3 +1,24 @@
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "浮点取整与窄化发生在坐标、像素和桶下标上，输入已由 1e4 级尺寸与 ±180° 坐标界定"
+)]
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "先转无符号的都是长度、计数与时间差，负数在此前已过滤"
+)]
+#![allow(
+    clippy::cloned_instead_of_copied,
+    reason = "元素类型不是 Copy（含 String / Map），copied 编译不过"
+)]
+#![allow(
+    clippy::many_single_char_names,
+    reason = "这里就是数学公式，单字母是行内记号"
+)]
+
 //! 运动学速度剖面：OU 配速 + 弯道预判刹车。
 //!
 //! 与「逐点硬限速」的区别：真人不会在入弯瞬间才减速，而是在**进入弯道前**
@@ -16,14 +37,14 @@
 //! 曲率由三点法现场计算，速度剖面基于 OU 过程。
 
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 use super::geo::{M_PER_DEG_LAT, distance, m_per_deg_lng};
 
 /// 标准正态抽样（Box-Muller）。
 ///
 /// 不引 `rand_distr`：它要额外拉依赖，而这里只需要一个标准正态。
-fn normal_sample(rng: &mut impl rand::Rng) -> f64 {
+fn normal_sample(rng: &mut impl rand::RngExt) -> f64 {
     let u1 = rng.random::<f64>().max(1e-12);
     let u2 = rng.random::<f64>();
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
@@ -32,17 +53,17 @@ fn normal_sample(rng: &mut impl rand::Rng) -> f64 {
 /// 运动学参数。
 #[derive(Clone, Copy, Debug)]
 pub struct KinParams {
-    /// 最大向心加速度 m/s²（决定弯道限速上限）。
+    /// 弯道向心加速度上限（m/s²），压住入弯速度。
     pub a_c_max: f64,
-    /// 最大制动减速度 m/s²（人体可接受的收速斜率）。
+    /// 收速时的最大制动减速度（m/s²），取人体舒适斜率。
     pub brake_max: f64,
-    /// 弯道预判前瞻距离（米）。
+    /// 入弯前向远处探多少米来预判限速。
     pub lookahead_m: f64,
-    /// 热身时长（秒）：起点从 0.85× 匀速 ramp 到 1.0×。
+    /// 起步热身秒数：速度从 0.85× 匀加速爬到巡航。
     pub warmup_s: f64,
-    /// OU 均值回归速率 θ（越小越持久）。
+    /// OU 回归速率 θ，数值越小惯性越长。
     pub theta: f64,
-    /// OU 波动率 σ（m/s / √s）。
+    /// OU 噪声强度 σ（m/s/√s）。
     pub sigma: f64,
     /// 终点冲刺：最后这一段距离（米）开始提速，0 表示不冲刺。
     ///
@@ -86,6 +107,7 @@ impl Default for KinParams {
 }
 
 /// 弯道限速：由向心加速度上限反解 `v = sqrt(a_c / κ)`。
+#[must_use]
 pub fn turn_speed_limit(a_c_max: f64, curvature: f64) -> f64 {
     if curvature <= 1e-9 {
         f64::INFINITY
@@ -119,10 +141,11 @@ fn curvature_at(a: (f64, f64), b: (f64, f64), c: (f64, f64), mid_lat: f64) -> f6
     let dot = x1 * x2 + y1 * y2;
     let angle = cross.atan2(dot);
     // 曲率 ≈ 转角 / 平均边长
-    angle / ((len1 + len2) / 2.0)
+    angle / f64::midpoint(len1, len2)
 }
 
 /// 轨迹的逐点累计弧长与曲率。
+#[must_use]
 pub fn arc_and_curvature(points: &[(f64, f64)]) -> (Vec<f64>, Vec<f64>) {
     let n = points.len();
     let mut s = Vec::with_capacity(n);
@@ -150,6 +173,7 @@ pub fn arc_and_curvature(points: &[(f64, f64)]) -> (Vec<f64>, Vec<f64>) {
 ///
 /// 对每个前方曲率限速 `v_c`（距离 d），当前速度最多允许
 /// `sqrt(v_c² + 2·b·d)`，取所有候选最小值。
+#[must_use]
 pub fn speed_limit_ahead(s_list: &[f64], k_list: &[f64], s0: f64, p: &KinParams) -> f64 {
     let mut v_max = f64::INFINITY;
     for (i, &si) in s_list.iter().enumerate() {
@@ -170,17 +194,18 @@ pub fn speed_limit_ahead(s_list: &[f64], k_list: &[f64], s0: f64, p: &KinParams)
 
 /// 生成速度序列：OU 均值回归 + 热身 ramp + 弯道预判限速 + 精确命中总里程。
 ///
-/// 返回逐点速度（m/s），总里程精确等于 `target_dist`。
+/// 返回逐点速度（m/s），总里程精确等于 `dist_goal`。
 #[expect(
     clippy::too_many_arguments,
     reason = "the pace profile is a function of several independent physical
     parameters; grouping them would hide which ones a caller sets"
 )]
+#[must_use]
 pub fn pace_profile(
     points: &[(f64, f64)],
     v0: f64,
     dts: &[f64],
-    target_dist: f64,
+    dist_goal: f64,
     seed: u64,
     p: &KinParams,
     floor: f64,
@@ -225,12 +250,12 @@ pub fn pace_profile(
     let mut v = v0;
     let mut t = 0.0f64;
     for &dt in dts {
-        let ramp = if t < p.warmup_s {
-            0.85 + 0.15 * (t / p.warmup_s.max(1.0))
+        let warm = p.warmup_s.max(1.0);
+        let mu = if t < p.warmup_s {
+            v0 * (0.85 + 0.15 * (t / warm))
         } else {
-            1.0
+            v0
         };
-        let mu = v0 * ramp;
         v += p.theta * (mu - v) * dt + sigma * dt.sqrt() * normal_sample(&mut rng);
         v = v.clamp(floor, ceil);
         w.push(v);
@@ -274,7 +299,7 @@ pub fn pace_profile(
     }
 
     // ③ 精确命中目标里程（尊重逐点 cap）
-    fit_capped(&mut w, dts, target_dist, floor, &caps);
+    fit_capped(&mut w, dts, dist_goal, floor, &caps);
 
     // ④ 中途停顿点——这一条决定 App 配速图长什么样
     //
@@ -309,7 +334,7 @@ pub fn pace_profile(
             // 差额摊给其余点。不能回头再跑一次 `fit_capped`——它会把停顿点
             // 抬回 floor，等于白做，所以这里绕开被停顿的点逐个补。
             let cur: f64 = w.iter().zip(dts).map(|(a, b)| a * b).sum();
-            let deficit = target_dist - cur;
+            let deficit = dist_goal - cur;
             if deficit > 0.0 {
                 let free: Vec<usize> = (0..w.len()).filter(|i| !stalled.contains(i)).collect();
                 if !free.is_empty() {
@@ -328,15 +353,16 @@ pub fn pace_profile(
 
 /// 等比分摊使 `Σ v·dt` 精确等于 `target`，越界点钳在自己的 cap 上。
 fn fit_capped(w: &mut [f64], dts: &[f64], target: f64, floor: f64, caps: &[f64]) {
-    for _ in 0..64 {
-        let cur: f64 = w.iter().zip(dts).map(|(x, dt)| x * dt).sum();
-        if (cur - target).abs() <= 0.5 {
+    const TOL_M: f64 = 0.5;
+    for _pass in 0..64 {
+        let dist: f64 = w.iter().zip(dts).map(|(v, dt)| v * dt).sum();
+        if (dist - target).abs() <= TOL_M {
             break;
         }
-        let k = target / cur;
+        let ratio = target / dist;
         for (i, wi) in w.iter_mut().enumerate() {
             let cap = caps.get(i).copied().unwrap_or(f64::INFINITY);
-            *wi = (*wi * k).clamp(floor, cap);
+            *wi = (*wi * ratio).clamp(floor, cap);
         }
     }
     for (i, wi) in w.iter_mut().enumerate() {
@@ -353,6 +379,7 @@ fn fit_capped(w: &mut [f64], dts: &[f64], target: f64, floor: f64, caps: &[f64])
 ///
 /// 之前这里只有「相邻差 < 波动幅度 × 系数」这种断言，白噪声也能过，
 /// 等于没测。要看序列有没有时间相关性，必须用自相关本身。
+#[must_use]
 pub fn lag1_autocorr(xs: &[f64]) -> f64 {
     if xs.len() < 3 {
         return 0.0;
@@ -375,6 +402,7 @@ pub fn lag1_autocorr(xs: &[f64]) -> f64 {
 }
 
 /// 白噪声的 lag-1 自相关置信上界（95%），约 2/√n。
+#[must_use]
 pub fn noise_upper_bound(n: usize) -> f64 {
     if n < 4 {
         return 1.0;
@@ -448,7 +476,9 @@ mod tests {
 
     #[test]
     fn curvature_zero_on_straight() {
-        let pts: Vec<(f64, f64)> = (0..20).map(|i| (30.5, 104.0 + i as f64 * 1e-5)).collect();
+        let pts: Vec<(f64, f64)> = (0..20)
+            .map(|i| (30.5, 104.0 + f64::from(i) * 1e-5))
+            .collect();
         let (_, k) = arc_and_curvature(&pts);
         for (i, v) in k.iter().enumerate() {
             assert!(v.abs() < 1e-4, "直线第 {i} 点曲率 {v} 应接近 0");
@@ -489,7 +519,7 @@ mod tests {
     #[test]
     fn profile_hits_target_distance() {
         let pts: Vec<(f64, f64)> = (0..200)
-            .map(|i| (30.5, 104.0 + i as f64 * 5.0 / m_per_deg_lng(30.5)))
+            .map(|i| (30.5, 104.0 + f64::from(i) * 5.0 / m_per_deg_lng(30.5)))
             .collect();
         let dts = vec![2.0; 199];
         let target = 1000.0;
@@ -514,7 +544,7 @@ mod tests {
     #[test]
     fn profile_respects_envelope() {
         let pts: Vec<(f64, f64)> = (0..100)
-            .map(|i| (30.5, 104.0 + i as f64 * 5.0 / m_per_deg_lng(30.5)))
+            .map(|i| (30.5, 104.0 + f64::from(i) * 5.0 / m_per_deg_lng(30.5)))
             .collect();
         let dts = vec![2.0; 99];
         let w = pace_profile(
@@ -545,7 +575,7 @@ mod tests {
     #[test]
     fn profile_is_autocorrelated() {
         let pts: Vec<(f64, f64)> = (0..300)
-            .map(|i| (30.5, 104.0 + i as f64 * 5.0 / m_per_deg_lng(30.5)))
+            .map(|i| (30.5, 104.0 + f64::from(i) * 5.0 / m_per_deg_lng(30.5)))
             .collect();
         let dts = vec![1.5; 299];
         let w = pace_profile(
@@ -578,7 +608,7 @@ mod tests {
     #[test]
     fn white_noise_is_not_autocorrelated() {
         use rand::rngs::StdRng;
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut rng = StdRng::seed_from_u64(42);
         let noise: Vec<f64> = (0..500).map(|_| rng.random_range(-1.0..1.0)).collect();
         let r1 = lag1_autocorr(&noise);
@@ -593,7 +623,7 @@ mod tests {
     #[test]
     fn finishes_with_a_kick() {
         let pts: Vec<(f64, f64)> = (0..400)
-            .map(|i| (30.5, 104.0 + i as f64 * 5.0 / m_per_deg_lng(30.5)))
+            .map(|i| (30.5, 104.0 + f64::from(i) * 5.0 / m_per_deg_lng(30.5)))
             .collect();
         let dts = vec![1.8; 399];
         // σ=0：这条测的是冲刺项本身。σ 拉到真机量级（1.10）之后，噪声
@@ -616,7 +646,7 @@ mod tests {
     #[test]
     fn kick_can_be_disabled() {
         let pts: Vec<(f64, f64)> = (0..200)
-            .map(|i| (30.5, 104.0 + i as f64 * 5.0 / m_per_deg_lng(30.5)))
+            .map(|i| (30.5, 104.0 + f64::from(i) * 5.0 / m_per_deg_lng(30.5)))
             .collect();
         let dts = vec![1.8; 199];
         let p = KinParams {
@@ -637,7 +667,7 @@ mod tests {
     #[test]
     fn deterministic_for_same_seed() {
         let pts: Vec<(f64, f64)> = (0..80)
-            .map(|i| (30.5, 104.0 + i as f64 * 5.0 / m_per_deg_lng(30.5)))
+            .map(|i| (30.5, 104.0 + f64::from(i) * 5.0 / m_per_deg_lng(30.5)))
             .collect();
         let dts = vec![2.0; 79];
         let a = pace_profile(

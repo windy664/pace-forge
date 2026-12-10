@@ -1,9 +1,9 @@
-//! NetSecKit 4.2.4 协议常量。
+//! `NetSecKit` 4.2.4 协议常量。
 //!
 //! 数值经实机报文验证；**出处不是 `libnetseckit-4.2.4.so`**——7.4.20 的
 //! 逆向（2026-11-23）把该 so 的 .text 全量反汇编后，三段 KDF 的 `ror #8/#24`、
-//! MD5 K 表/IV、RSA、盐常量全部 0 命中，它只是易盾 NetSecKit 的通用密码学
-//! JNI 后端（SM2 + LibTomMath + rijndael）。这些常量的真实来源未定位，
+//! MD5 K 表/IV、RSA、盐常量全部 0 命中，它只是易盾 `NetSecKit` 的通用密码学
+//! JNI 后端（SM2 + `LibTomMath` + rijndael）。这些常量的真实来源未定位，
 //! 现有值是「能对上服务器」的经验值，按【实机联调】这一级引用。
 //! 每一处改动都必须重新跑 `cargo test` 并用 `selftest` 对真实服务器确认。
 
@@ -12,7 +12,7 @@
 /// 出处可以再收一格：7.4.20 的 `NativeNetworkGatewaySign.salt()` 读的就是
 /// `SportJniUtils.getSecretKey(5)`，失败才回落到 `R.string.md5_sign_salt`；
 /// `SportJniUtils` 的 `<clinit>` 是 `System.loadLibrary("swsport")`，所以这个
-/// 盐是 **`libswsport.so` 里的常量**，既不在 dex 字符串表里（Inverx FridaDump
+/// 盐是 **`libswsport.so` 里的常量**，既不在 dex 字符串表里（Inverx `FridaDump`
 /// 8 个 dex 全量 0 命中），也不在 `libnetseckit-4.2.4.so` 里。
 /// 见 `docs/notes/FRIDADUMP-7420-CHECK.md`。
 pub const SIGN_SALT: &str = "2slhe02lsfiwowlcixisla_sls-_slaor";
@@ -68,4 +68,8 @@ pub mod hosts {
     pub const DATAPOINT: &str = "https://datapoint.gxapp.iydsj.com";
     /// 合作方接口网关。
     pub const PARTNER: &str = "https://partner.iydsj.com";
+    /// 活动网关，**明文 http**（`NativeNetworkBootstrap.buildConfig()` 的
+    /// `domains` 表里原样如此）。目前没有任何链路用到它，只是别在逆向笔记里
+    /// 说「只有四个域名」——留在这里当证据。
+    pub const ACTIVITY: &str = "http://api.physictool.iydsj.com";
 }

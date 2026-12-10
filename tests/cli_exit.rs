@@ -1,11 +1,12 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "集成测试里的断言与夹具，失败就该 panic"
+)]
 //! 命令行退出码约定的端到端回归：起真实的二进制，看它退几。
 
 // Integration tests panic on purpose; the workspace lints deny that only in production code.
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "assertions in tests"
-)]
 
 use std::{fs, process::Command};
 

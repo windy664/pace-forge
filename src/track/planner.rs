@@ -1,3 +1,36 @@
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "浮点取整与窄化发生在坐标、像素和桶下标上，输入已由 1e4 级尺寸与 ±180° 坐标界定"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "i64/usize 互转只发生在时间戳与下标，值域小于 2^31"
+)]
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "先转无符号的都是长度、计数与时间差，负数在此前已过滤"
+)]
+#![allow(
+    clippy::missing_errors_doc,
+    reason = "这个入口的错误类别已在返回值与调用方注释里说明"
+)]
+#![allow(
+    clippy::similar_names,
+    reason = "几何公式里 lat/lng/x/y 是通用记号，改名反而看不清式子"
+)]
+#![allow(
+    clippy::too_many_lines,
+    reason = "这些是平铺的数据表、注册表或测试夹具，按行数切开反而看不出全貌"
+)]
+#![allow(
+    clippy::unnecessary_wraps,
+    reason = "签名要和同类公开入口保持一致（统一返回 Result）"
+)]
+
 //! 轨迹规划：打卡点 → 闭环 → 密集采样 → 里程对齐。
 //!
 //! 目标：给定起点、打卡点和目标里程/时长，产出一条能过服务端校验的轨迹。
@@ -9,7 +42,7 @@
 //! 4. 每 10 秒桶必须有自然抖动，不能等距
 
 use crate::error::{Error, ErrorKind};
-use rand::Rng;
+use rand::RngExt;
 
 use super::geo::{distance, nearest_index, nudge_to, sample_along, scale_to_length};
 
@@ -145,7 +178,12 @@ fn catmull_point(
     reason = "non-empty is guaranteed by the construction above"
 )]
 /// 按请求规划一条轨迹；`rng` 供抖动使用，传入即可复现。
-pub fn plan(req: &PlanRequest, rng: &mut impl Rng) -> Result<PlanResult, Error> {
+///
+/// # Panics
+///
+/// 只在内部不变量被破坏时 panic（下标依赖调用方已校验的长度）；
+/// 通过公开入口的正常输入不会走到。
+pub fn plan(req: &PlanRequest, rng: &mut impl RngExt) -> Result<PlanResult, Error> {
     if req.total_distance_m <= 0.0 {
         return Err(ErrorKind::fence("目标里程必须为正".into()));
     }
@@ -182,8 +220,10 @@ pub fn plan(req: &PlanRequest, rng: &mut impl Rng) -> Result<PlanResult, Error> 
     // 缩放即可。只有明显超出（超过容差上限）才是真的装不下。
     if ring_len > slack {
         return Err(ErrorKind::fence(format!(
-            "目标里程 {:.0}m 装不下这 {n} 个打卡点（最短闭环 {ring_len:.0}m）",
+            "目标里程 {:.0}m 装不下这 {n} 个打卡点（最短闭环 {ring_len:.0}m，锚点 {:.4},{:.4}）",
             req.total_distance_m,
+            req.center_lat,
+            req.center_lng,
             n = cps.len()
         )));
     }
@@ -211,8 +251,7 @@ pub fn plan(req: &PlanRequest, rng: &mut impl Rng) -> Result<PlanResult, Error> 
     // 否则尾巴会把里程跑满，再把终点追加进去就超了。
     let to_end = req
         .end
-        .map(|e| super::geo::distance(*route.last().unwrap(), e))
-        .unwrap_or(0.0);
+        .map_or(0.0, |e| super::geo::distance(*route.last().unwrap(), e));
     let remaining = (req.total_distance_m - ring_len * laps as f64 - to_end).max(0.0);
     if remaining > 0.0 && ring.len() > 1 {
         let open: Vec<(f64, f64)> = ring[..ring.len() - 1].to_vec();
@@ -367,7 +406,10 @@ enum CheckpointKind {
     None,
 }
 
-fn resolve_checkpoints(req: &PlanRequest, rng: &mut impl Rng) -> (Vec<Checkpoint>, CheckpointKind) {
+fn resolve_checkpoints(
+    req: &PlanRequest,
+    rng: &mut impl RngExt,
+) -> (Vec<Checkpoint>, CheckpointKind) {
     if !req.checkpoints.is_empty() {
         return (req.checkpoints.clone(), CheckpointKind::Official);
     }
@@ -490,7 +532,8 @@ fn square_ring(lat: f64, lng: f64, side_m: f64) -> Vec<(f64, f64)> {
     ]
 }
 
-/// 等间隔时间戳，末点精确等于 start + total_sec。
+/// 等间隔时间戳，末点精确等于 start + `total_sec`。
+#[must_use]
 pub fn assign_times(n: usize, start_ms: i64, total_sec: i64) -> Vec<i64> {
     let end = start_ms + total_sec * 1000;
     if n <= 1 {
@@ -850,7 +893,7 @@ mod tests {
     fn smoothing_keeps_point_count() {
         let pts: Vec<(f64, f64)> = (0..40)
             .map(|i| {
-                let t = i as f64 / 39.0;
+                let t = f64::from(i) / 39.0;
                 if t < 0.5 {
                     (30.5 + t * 0.002, 104.0)
                 } else {
@@ -866,5 +909,37 @@ mod tests {
             let d = super::super::geo::distance(*cp, q);
             assert!(d < 0.01, "控制点 {i} 偏离样条 {d:.4}m，插值没穿过它");
         }
+    }
+
+    /// 锚点离打卡点上千公里时，错误信息必须把锚点带出来。
+    ///
+    /// 实盘（#85）：批量跑的请求体没带坐标，用了默认兜底 (30.5, 104.0)，
+    /// 湖南的五个点绕出一个 2109751m 的闭环，报错只说「目标 3000m 装不下」，
+    /// 用户完全看不出问题在锚点。锚点是这条报错里唯一能自证的信息。
+    #[test]
+    fn too_long_ring_names_the_anchor() {
+        let mut req = base_req();
+        req.checkpoints = [
+            (27.952_904, 112.984_696),
+            (27.953_010, 112.984_700),
+            (27.953_120, 112.984_710),
+            (27.953_230, 112.984_720),
+            (27.953_340, 112.984_730),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (lat, lng))| Checkpoint {
+            lat,
+            lng,
+            glat: lat,
+            glon: lng,
+            name: format!("P{i}"),
+        })
+        .collect();
+        req.total_distance_m = 3000.0;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        let err = plan(&req, &mut rng).unwrap_err().to_string();
+        assert!(err.contains("装不下"), "{err}");
+        assert!(err.contains("锚点 30.5000,104.0000"), "报错没带锚点: {err}");
     }
 }

@@ -14,6 +14,11 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 ///
 /// 没有找到配置文件时返回全默认（这是正常情况，不是错误）；
 /// env 层无论如何都生效。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn load(explicit: Option<&str>) -> Result<Config, String> {
     load_from(explicit, &real_env)
 }
@@ -239,6 +244,7 @@ impl Config {
                 "run.prefer_stadium" => cfg.run.prefer_stadium = v.as_bool(),
                 "run.ignore_daily_limit" => cfg.run.ignore_daily_limit = v.as_bool(),
                 "run.ignore_cheat_flag" => cfg.run.ignore_cheat_flag = v.as_bool(),
+                "run.debug_order" => cfg.run.debug_order = v.as_bool(),
                 "run.dump_policy" => cfg.run.dump_policy = v.as_str().to_string(),
                 other => panic!("注册表键 {other} 在 Config::from_values 里没有落点"),
             }

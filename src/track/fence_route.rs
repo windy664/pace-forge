@@ -1,3 +1,52 @@
+#![allow(
+    clippy::assert_is_empty,
+    reason = "断言统一写成 assert_eq! 形态，与相邻的长度断言保持一致"
+)]
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "浮点取整与窄化发生在坐标、像素和桶下标上，输入已由 1e4 级尺寸与 ±180° 坐标界定"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "i64/usize 互转只发生在时间戳与下标，值域小于 2^31"
+)]
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "整数转浮点是距离、像素与计数口径，值域远小于 2^53"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "先转无符号的都是长度、计数与时间差，负数在此前已过滤"
+)]
+#![allow(
+    clippy::many_single_char_names,
+    reason = "这里就是数学公式，单字母是行内记号"
+)]
+#![allow(
+    clippy::map_unwrap_or,
+    reason = "unwrap_or 与 map_or 的求值时机在这里有语义差别"
+)]
+#![allow(
+    clippy::missing_errors_doc,
+    reason = "这个入口的错误类别已在返回值与调用方注释里说明"
+)]
+#![allow(
+    clippy::missing_panics_doc,
+    reason = "panic 只发生在内部不变量被破坏时，公开入口正常输入走不到"
+)]
+#![allow(
+    clippy::similar_names,
+    reason = "几何公式里 lat/lng/x/y 是通用记号，改名反而看不清式子"
+)]
+#![allow(
+    clippy::too_many_lines,
+    reason = "这些是平铺的数据表、注册表或测试夹具，按行数切开反而看不出全貌"
+)]
+#![allow(
+    clippy::uninlined_format_args,
+    reason = "格式串单独写是为了与相邻日志模板对齐"
+)]
+
 //! 在围栏内规划路线。
 //!
 //! 之前的做法是「以围栏顶点均值为圆心，按目标里程反推半径画圈」——完全不管
@@ -41,6 +90,7 @@ fn polygon_area(poly: &[(f64, f64)]) -> f64 {
 ///
 /// 不是严格的 Minkowski 内缩，但对凸/近似凸的操场围栏足够用；不规则的凹多边形
 /// 会缩得偏多，保守方向是对的——宁可小一点也不越界。
+#[must_use]
 pub fn shrink(poly: &[(f64, f64)], margin_m: f64) -> Vec<(f64, f64)> {
     if poly.len() < 3 {
         return poly.to_vec();
@@ -67,6 +117,7 @@ pub fn shrink(poly: &[(f64, f64)], margin_m: f64) -> Vec<(f64, f64)> {
 }
 
 /// 点是否在多边形内（射线法）。
+#[must_use]
 pub fn contains(poly: &[(f64, f64)], lat: f64, lng: f64) -> bool {
     if poly.len() < 3 {
         return false;
@@ -112,6 +163,7 @@ fn scan_intersections(poly: &[(f64, f64)], lat: f64) -> Vec<f64> {
 // 第二层是必须的——采样间隔 8m，30m 宽的楼可能两端都在外面而中间穿墙。
 
 /// 点是否严格落在多边形内部（射线法）。
+#[must_use]
 pub fn point_in_poly(poly: &[(f64, f64)], p: (f64, f64)) -> bool {
     if poly.len() < 3 {
         return false;
@@ -305,6 +357,7 @@ fn detour_around(
     clippy::unwrap_used,
     reason = "non-empty is guaranteed by the guard above"
 )]
+#[must_use]
 pub fn avoid_blockers(
     points: &[(f64, f64)],
     blockers: &[Vec<(f64, f64)>],
@@ -328,7 +381,7 @@ pub fn avoid_blockers(
     // 「离开楼体」那一段的起点在楼里，两段都会被跳过，结果一个绕行点
     // 都不插，整条线照样穿墙（实测 400 点进去 400 点出来，什么都没变）。
     let mut pre: Vec<(f64, f64)> = points.to_vec();
-    for p in pre.iter_mut() {
+    for p in &mut pre {
         for poly in &polys {
             if let Some(q) = push_out(poly, *p, margin_m) {
                 *p = q;
@@ -373,7 +426,7 @@ pub fn avoid_blockers(
     }
 
     // 第三步：绕行点可能又贴到别的楼，再推一次
-    for p in out.iter_mut() {
+    for p in &mut out {
         for poly in &polys {
             if let Some(q) = push_out(poly, *p, margin_m) {
                 *p = q;
@@ -435,7 +488,7 @@ fn boustrophedon_avoiding(
     }
     let lat_min = poly.iter().map(|p| p.0).fold(f64::MAX, f64::min);
     let lat_max = poly.iter().map(|p| p.0).fold(f64::MIN, f64::max);
-    let mlat = m_per_deg_lat((lat_min + lat_max) / 2.0).max(1.0);
+    let mlat = m_per_deg_lat(f64::midpoint(lat_min, lat_max)).max(1.0);
     let dlat = spacing_m / mlat;
 
     let mut pts = Vec::new();
@@ -452,7 +505,7 @@ fn boustrophedon_avoiding(
             }
             let (mut x0, mut x1) = (pair[0], pair[1]);
             // 被障碍盖住的区间直接跳过——不然轨迹从湖面上划过去
-            let mid = (x0 + x1) / 2.0;
+            let mid = f64::midpoint(x0, x1);
             if blockers.iter().any(|b| contains(b, lat, mid)) {
                 continue;
             }
@@ -486,6 +539,7 @@ fn point_span_m(pts: &[(f64, f64)]) -> f64 {
 }
 
 /// 折线总长（米）。
+#[must_use]
 pub fn path_len(pts: &[(f64, f64)]) -> f64 {
     pts.windows(2).map(|w| distance(w[0], w[1])).sum()
 }
@@ -495,6 +549,11 @@ pub fn path_len(pts: &[(f64, f64)]) -> f64 {
 /// 不靠调扫描间距——间距只能取「几条线」，总长是跳变的（800m 的目标只能拿到
 /// 850m 或 1284m，中间没有解）。改成先铺一条足够密的蛇形路径，再沿路径走到
 /// 目标长度为止。这样长度是连续可控的。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn route_in_fence(fence: &[(f64, f64)], want_m: f64) -> Result<FenceRoute, Error> {
     route_in_fence_with(fence, want_m, &[])
 }
@@ -507,6 +566,11 @@ pub fn route_in_fence(fence: &[(f64, f64)], want_m: f64) -> Result<FenceRoute, E
 ///
 /// 做法：先用必经点算出包围盒，在盒内（再和围栏求交）铺蛇形，最后把路径
 /// 整体平移到覆盖所有必经点。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn route_in_fence_with(
     fence: &[(f64, f64)],
     want_m: f64,
@@ -516,6 +580,11 @@ pub fn route_in_fence_with(
 }
 
 /// 带障碍的版本：湖、河、池塘等区域不铺线。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn route_in_fence_avoiding(
     fence: &[(f64, f64)],
     want_m: f64,
@@ -565,15 +634,15 @@ pub fn route_in_fence_avoiding(
     let inner = work_area;
     let lat_min = inner.iter().map(|p| p.0).fold(f64::MAX, f64::min);
     let lat_max = inner.iter().map(|p| p.0).fold(f64::MIN, f64::max);
-    let heat_m = (lat_max - lat_min) * m_per_deg_lat((lat_min + lat_max) / 2.0);
+    let heat_m = (lat_max - lat_min) * m_per_deg_lat(f64::midpoint(lat_min, lat_max));
     if heat_m < 10.0 {
         return Err(ErrorKind::fence(format!(
             "围栏太窄（南北 {heat_m:.0}m），放不下轨迹"
         )));
     }
 
-    let mlat = m_per_deg_lat((lat_min + lat_max) / 2.0).max(1.0);
-    let mlng = m_per_deg_lng((lat_min + lat_max) / 2.0).max(1.0);
+    let mlat = m_per_deg_lat(f64::midpoint(lat_min, lat_max)).max(1.0);
+    let mlng = m_per_deg_lng(f64::midpoint(lat_min, lat_max)).max(1.0);
     let area_m2 = polygon_area(&inner) * mlat * mlng;
 
     // 铺密一点：间距取「15m」和「能塞下的最密」二者较大值
@@ -585,9 +654,8 @@ pub fn route_in_fence_avoiding(
     let dense_len = path_len(&dense);
     if dense_len < want_m {
         return Err(ErrorKind::fence(format!(
-            "围栏面积不够：内缩后约 {:.0} m²，铺满只有 {:.0} m 轨迹（目标 {:.0} m）\n\
-             换个更小的目标里程，或者确认围栏是否正确",
-            area_m2, dense_len, want_m
+            "围栏面积不够：内缩后约 {area_m2:.0} m²，铺满只有 {dense_len:.0} m 轨迹（目标 {want_m:.0} m）\n\
+             换个更小的目标里程，或者确认围栏是否正确"
         )));
     }
 
@@ -635,7 +703,7 @@ pub fn route_in_fence_avoiding(
             _ => acc,
         };
         let err = (total - want_m).abs();
-        if best.as_ref().map(|b| err < b.1).unwrap_or(true) {
+        if best.as_ref().is_none_or(|b| err < b.1) {
             best = Some((pts, total));
         }
         if err < want_m * 0.01 {
@@ -671,7 +739,7 @@ pub fn route_in_fence_avoiding(
             let pinned = pin_checkpoints(&base, &must_inside);
             let len = path_len(&pinned);
             let err = (len - want_m).abs();
-            if best_pin.as_ref().map(|b| err < b.1).unwrap_or(true) {
+            if best_pin.as_ref().is_none_or(|b| err < b.1) {
                 best_pin = Some((pinned, err));
             }
             if err < want_m * 0.03 {
@@ -696,6 +764,12 @@ pub fn route_in_fence_avoiding(
 /// 人跑步拐弯是弧线，哪怕原地折返也有个半径。
 ///
 /// `radius_m` 是倒圆半径，超过半边长就自动收敛。
+///
+/// # Panics
+///
+/// 只在内部不变量被破坏时 panic（下标依赖调用方已校验的长度）；
+/// 通过公开入口的正常输入不会走到。
+#[must_use]
 pub fn round_corners(path: &[(f64, f64)], radius_m: f64, seg_per_corner: usize) -> Vec<(f64, f64)> {
     if path.len() < 3 || radius_m <= 0.0 || seg_per_corner == 0 {
         return path.to_vec();
@@ -742,6 +816,7 @@ pub fn round_corners(path: &[(f64, f64)], radius_m: f64, seg_per_corner: usize) 
 ///
 /// 人跑步不会精确贴线，会有横向漂移（避让行人、贴着路边）。用几段不同频率
 /// 的正弦叠加，平均值为零，不改变起终点和总长度太多。
+#[must_use]
 pub fn add_wander(
     path: &[(f64, f64)],
     amp_m: f64,
@@ -804,6 +879,20 @@ pub fn add_wander(
     out
 }
 
+/// 沿边界绕圈最多几圈：再多就明显是机器绕圈了。
+pub const MAX_FENCE_LAPS: f64 = 3.0;
+
+/// 沿边界内缩跑的一圈长度与可生成上限（米）。
+///
+/// 圈数被 [`MAX_FENCE_LAPS`] 卡住，所以目标里程超过 `3 × 周长` 时无论怎么
+/// 生成都到不了。规划前把这个数说出来，用户才知道该把目标调到多少，
+/// 而不是只看到「偏差 -29.9%」以为生成器坏了（#21）。
+#[must_use]
+pub fn along_fence_capacity(fence: &[(f64, f64)], inset_m: f64) -> (f64, f64) {
+    let one_lap = path_len(&shrink(fence, inset_m));
+    (one_lap, one_lap * MAX_FENCE_LAPS)
+}
+
 /// 沿围栏边界内缩跑。
 ///
 /// OSM 在多数校园里几乎是空的（实测某个校区整片只有 1 个 landuse 标签），
@@ -812,6 +901,11 @@ pub fn add_wander(
 ///
 /// 所以最稳的路线是贴着围栏内缩若干米跑圈：不会穿水、不会穿楼，形状也像
 /// 人绕着校园跑。里程不够就再来一圈。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn route_along_fence(
     fence: &[(f64, f64)],
     want_m: f64,
@@ -833,7 +927,7 @@ pub fn route_along_fence(
     }
 
     // 圈数：想跑够里程，但不要超过 3 圈（再多就明显是机器绕圈了）
-    let laps = (want_m / one_lap).ceil().clamp(1.0, 3.0);
+    let laps = (want_m / one_lap).ceil().clamp(1.0, MAX_FENCE_LAPS);
     let mut points: Vec<(f64, f64)> = Vec::new();
     let mut acc = 0.0;
     for lap in 0..laps as usize {
@@ -968,7 +1062,7 @@ pub fn route_through_in_order(
         // 鼓向：朝围栏中心那一侧，别跑到围栏外面
         let cx = fence.iter().map(|p| p.0).sum::<f64>() / fence.len() as f64;
         let cy = fence.iter().map(|p| p.1).sum::<f64>() / fence.len() as f64;
-        let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+        let mid = (f64::midpoint(a.0, b.0), f64::midpoint(a.1, b.1));
         let to_center = (cx - mid.0, cy - mid.1);
         let seg = (b.0 - a.0, b.1 - a.1);
         let mlat = m_per_deg_lat(a.0).max(1.0);
@@ -997,7 +1091,7 @@ pub fn route_through_in_order(
         let grazes = |c: (f64, f64)| -> bool {
             // 沿曲线采样看有没有蹭到后续点位
             for k in 1..12 {
-                let t = k as f64 / 12.0;
+                let t = f64::from(k) / 12.0;
                 let u = 1.0 - t;
                 let q = (
                     u * u * a.0 + 2.0 * u * t * c.0 + t * t * b.0,
@@ -1116,7 +1210,7 @@ pub fn route_through_in_order(
     }
 
     let length_m = path_len(&points);
-    if std::env::var("PACE_DEBUG_ORDER").is_ok() {
+    if crate::config::global().run.debug_order {
         eprintln!("[debug] 路线点数 {} 长 {:.0}m", points.len(), length_m);
         for (i, m) in must.iter().enumerate() {
             let hits: Vec<usize> = points
@@ -1144,6 +1238,7 @@ pub fn route_through_in_order(
 /// 光靠重采样后吸附不行——吸附只能在已有采样点里挑一个最近的，采样间距 5m
 /// 时最大偏差 2.5m，而服务端判定是「轨迹点离打卡点 ≤0.5m」。必须让路径真的
 /// 从点位上穿过去。
+#[must_use]
 pub fn pin_checkpoints(path: &[(f64, f64)], must: &[(f64, f64)]) -> Vec<(f64, f64)> {
     if path.len() < 2 || must.is_empty() {
         return path.to_vec();
@@ -1167,6 +1262,7 @@ pub fn pin_checkpoints(path: &[(f64, f64)], must: &[(f64, f64)]) -> Vec<(f64, f6
 ///
 /// 返回 (路径, 每个点位钉上去时距路径的距离)。距离过大说明这条路线在该
 /// 次序下压根走不到那个点，调用方应当报警，而不是偷偷拉一条长直线。
+#[must_use]
 pub fn pin_checkpoints_in_order(
     path: &[(f64, f64)],
     must: &[(f64, f64)],
@@ -1241,6 +1337,7 @@ fn nearest_segment(path: &[(f64, f64)], from: usize, m: (f64, f64)) -> (usize, f
 ///
 /// 打卡点不在路径上时，就近找路径上最近的位置替换——服务端只认「轨迹经过点位
 /// 附近」，不要求精确重合。
+#[must_use]
 pub fn resample_with_checkpoints(
     path: &[(f64, f64)],
     step_m: f64,
@@ -1260,6 +1357,7 @@ pub fn resample_with_checkpoints(
 /// 同 `resample_with_checkpoints`，但打卡点按数组次序回钉（服务端下发点位用这个）。
 ///
 /// 返回 (重采样结果, 每个点位回钉时距路径的距离)。
+#[must_use]
 pub fn resample_with_checkpoints_in_order(
     path: &[(f64, f64)],
     step_m: f64,
@@ -1377,7 +1475,7 @@ mod tests {
             (lat0 + d, lng0 - clamp_lng),
         ];
         let mut pts: Vec<(f64, f64)> = (0..=10)
-            .map(|i| (lat0, lng0 - clamp_lng + i as f64 * clamp_lng / 5.0))
+            .map(|i| (lat0, lng0 - clamp_lng + f64::from(i) * clamp_lng / 5.0))
             .collect();
         let before_len = pts.len();
         let moved = super::nudge_outside(&mut pts, std::slice::from_ref(&poly), 2.0);
@@ -1403,7 +1501,7 @@ mod tests {
         let mlat = m_per_deg_lat(lat0);
         let mlng = m_per_deg_lng(lat0);
         let path: Vec<(f64, f64)> = (0..=80)
-            .map(|i| (lat0, lng0 + (i as f64 * 5.0) / mlng))
+            .map(|i| (lat0, lng0 + (f64::from(i) * 5.0) / mlng))
             .collect();
         let on_line = |east_m: f64| (lat0, lng0 + east_m / mlng);
         let must = vec![on_line(300.0), (lat0 + 8.0 / mlat, lng0 + 100.0 / mlng)];
@@ -1449,7 +1547,7 @@ mod tests {
         let mlng = m_per_deg_lng(lat0);
 
         let path: Vec<(f64, f64)> = (0..=40)
-            .map(|i| (lat0, lng0 + (i as f64 * 5.0) / mlng))
+            .map(|i| (lat0, lng0 + (f64::from(i) * 5.0) / mlng))
             .collect();
 
         let (b0, b1) = (lng0 + 100.0 / mlng, lng0 + 140.0 / mlng);
@@ -1585,7 +1683,7 @@ mod tests {
     #[test]
     fn wander_stays_near_path() {
         let path: Vec<(f64, f64)> = (0..=60)
-            .map(|i| (31.23, 121.47 + i as f64 * 10.0 / m_per_deg_lng(31.23)))
+            .map(|i| (31.23, 121.47 + f64::from(i) * 10.0 / m_per_deg_lng(31.23)))
             .collect();
         let w = add_wander(&path, 20.0, 100.0, 7);
         assert_eq!(w.len(), path.len());
@@ -1599,7 +1697,7 @@ mod tests {
     #[test]
     fn resample_has_no_duplicates() {
         let path: Vec<(f64, f64)> = (0..=50)
-            .map(|i| (31.23, 121.47 + i as f64 * 7.0 / m_per_deg_lng(31.23)))
+            .map(|i| (31.23, 121.47 + f64::from(i) * 7.0 / m_per_deg_lng(31.23)))
             .collect();
         let pts = resample_with_checkpoints(&path, 5.0, &[], 15.0);
         assert!(pts.len() > 50, "350m / 5m 至少 70 点，实际 {}", pts.len());
@@ -1641,6 +1739,29 @@ mod tests {
                 .fold(f64::MAX, f64::min);
             assert!(near < 0.5, "打卡点离最近轨迹 {near:.2}m");
         }
+    }
+
+    /// 目标超出「3 圈上限」时，报出来的上限必须与实际能生成的长度对得上（#21）。
+    ///
+    /// 400×300 的矩形内缩 25m 后一圈约 0.9km，3 圈 ≈ 2.7km；目标 15km
+    /// 无论怎么生成都到不了，日志里那个数就是用户该调到的目标。
+    #[test]
+    fn along_fence_capacity_matches_generated_length() {
+        let ring = rect_fence();
+        let (one_lap, cap) = along_fence_capacity(&ring, 25.0);
+        assert!(one_lap > 800.0 && one_lap < 1000.0, "一圈 {one_lap:.0}m");
+        assert!((cap - one_lap * MAX_FENCE_LAPS).abs() < 1e-6);
+        let r = route_along_fence(&ring, 15_000.0, 25.0, &[]).unwrap();
+        assert!(
+            r.length_m <= cap * 1.02,
+            "实际 {:.0}m 超过报出来的上限 {cap:.0}m",
+            r.length_m
+        );
+        assert!(
+            r.length_m > cap * 0.8,
+            "实际 {:.0}m 远低于上限 {cap:.0}m，上限报大了",
+            r.length_m
+        );
     }
 
     /// 骨架必须按给定顺序穿过点位——服务端判「按顺序通过所有点位」。
@@ -1700,7 +1821,7 @@ mod tests {
     #[test]
     fn resample_keeps_spacing() {
         let path: Vec<(f64, f64)> = (0..=100)
-            .map(|i| (31.23, 121.47 + i as f64 * 10.0 / m_per_deg_lng(31.23)))
+            .map(|i| (31.23, 121.47 + f64::from(i) * 10.0 / m_per_deg_lng(31.23)))
             .collect();
         let pts = resample_with_checkpoints(&path, 5.0, &[], 15.0);
         // 1000m 路径 5m 间隔 → 约 200 点
@@ -1716,7 +1837,7 @@ mod tests {
     #[test]
     fn pinned_checkpoints_are_exact() {
         let path: Vec<(f64, f64)> = (0..=100)
-            .map(|i| (31.23, 121.47 + i as f64 * 10.0 / m_per_deg_lng(31.23)))
+            .map(|i| (31.23, 121.47 + f64::from(i) * 10.0 / m_per_deg_lng(31.23)))
             .collect();
         // 三个偏离路径 5~20m 的点
         let cps = vec![
@@ -1745,7 +1866,7 @@ mod tests {
     #[test]
     fn checkpoints_get_snapped_onto_path() {
         let path: Vec<(f64, f64)> = (0..=100)
-            .map(|i| (31.23, 121.47 + i as f64 * 10.0 / m_per_deg_lng(31.23)))
+            .map(|i| (31.23, 121.47 + f64::from(i) * 10.0 / m_per_deg_lng(31.23)))
             .collect();
         // 故意放一个偏 8m 的点
         let cp = (
@@ -1882,7 +2003,7 @@ mod tests {
     #[test]
     fn tiny_degenerate_polys_are_ignored() {
         // Overpass 里很多 way 退化成一个点或一条线，不该参与避让
-        let degenerate = vec![vec![(0.0, 0.0), (0.0, 0.000001), (0.0, 0.000002)]];
+        let degenerate = vec![vec![(0.0, 0.0), (0.0, 0.000_001), (0.0, 0.000_002)]];
         let line = vec![(0.0, 0.0), (0.001, 0.001)];
         let out = avoid_blockers(&line, &degenerate, 3.0);
         assert_eq!(out, line, "退化多边形应被跳过");

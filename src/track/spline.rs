@@ -115,6 +115,7 @@ const REVERSAL_EPS: f64 = 0.35;
 /// - `step_m`：输出点的近似间距（米）。
 ///
 /// 返回的最后一个点与第一个点相同（环是闭合的）。
+#[must_use]
 pub fn loop_through(points: &[(f64, f64)], step_m: f64) -> Vec<(f64, f64)> {
     loop_through_with(
         points,
@@ -131,6 +132,7 @@ pub fn loop_through(points: &[(f64, f64)], step_m: f64) -> Vec<(f64, f64)> {
 /// 抽出来是为了能**在真实上报链上**扫参数 —— 急转是**上报尺度**的现象
 /// （几何上很缓的弯，采样点一稀就变成尖角），只看几何等距采样会量错。
 /// 参数默认值就是上面那几个常量，生产路径仍走 `loop_through`。
+#[must_use]
 pub fn loop_through_with(
     points: &[(f64, f64)],
     step_m: f64,
@@ -243,7 +245,7 @@ fn rotate_to_last_leg_mid(loop_pts: &[(f64, f64)], seg_start: usize) -> Vec<(f64
     }
     let mut out = Vec::with_capacity(loop_pts.len());
     out.extend_from_slice(&loop_pts[idx..]);
-    out.extend_from_slice(&loop_pts[..idx + 1]);
+    out.extend_from_slice(&loop_pts[..=idx]);
     out
 }
 
@@ -258,6 +260,7 @@ fn rotate_to_last_leg_mid(loop_pts: &[(f64, f64)], seg_start: usize) -> Vec<(f64
 /// - 叠加真机同款的 GPS 噪声（OU 过程）：相邻点有惯性，多圈自然成带。
 ///
 /// `distance_m` 是目标里程；实际长度会略超（最后一圈截到目标为止）。
+#[must_use]
 pub fn lap_track_through(
     points: &[(f64, f64)],
     distance_m: f64,
@@ -281,6 +284,7 @@ pub fn lap_track_through(
     clippy::too_many_arguments,
     reason = "参数扫描要同时驱动三个形状参数 + 两个判据阈值"
 )]
+#[must_use]
 pub fn lap_track_through_with(
     points: &[(f64, f64)],
     distance_m: f64,
@@ -359,7 +363,7 @@ pub fn lap_track_through_with(
 /// 的原值就是在那个间距下标定的）：θ ∝ spacing/14.9（相关长度按米恒定
 /// ≈100m）、σ ∝ √(spacing/14.9)（慢速漂移的带宽按米恒定 ≈2m）。
 fn add_gps_noise(pts: &mut [(f64, f64)], step_m: f64, seed: u64) {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let theta = 0.15 * (step_m / 14.9);
     let sigma = 1.1 * (step_m / 14.9).sqrt();
@@ -399,10 +403,10 @@ mod tests {
 
     /// 实测某校的 5 个点（数组序 1→4→5→2→3，环序 1→2→3→4→5）。
     fn scrambled() -> Vec<(f64, f64)> {
-        let lat = 23.457084;
+        let lat = 23.457_084;
         let mlat = m_per_deg_lat(lat);
         let mlng = m_per_deg_lng(lat);
-        let base = (lat, 113.499217);
+        let base = (lat, 113.499_217);
         let offs = [
             (0.0, 0.0),
             (-120.7, 129.7),
@@ -451,7 +455,7 @@ mod tests {
     fn geom_turns(alpha: f64, hs: f64, hr: f64) -> (usize, f64) {
         let loop_pts = loop_through_with(&scrambled(), 5.0, alpha, hs, hr, REVERSAL_EPS);
         let turns = turns_at_spacing(&loop_pts, 14.0);
-        let worst = turns.iter().cloned().fold(0.0f64, f64::max);
+        let worst = turns.iter().copied().fold(0.0f64, f64::max);
         (turns.iter().filter(|t| **t > 60.0).count(), worst)
     }
 
@@ -459,7 +463,7 @@ mod tests {
     fn junction_turns(alpha: f64, hs: f64, hr: f64) -> f64 {
         let tr = lap_track_through_with(&scrambled(), 3000.0, 5.0, 7, alpha, hs, hr, REVERSAL_EPS);
         let turns = turns_at_spacing(&tr, 14.0);
-        turns.iter().cloned().fold(0.0f64, f64::max)
+        turns.iter().copied().fold(0.0f64, f64::max)
     }
 
     /// **上报层**（真正发出去的那批点）的首次经过序：跑完整条上报链，
@@ -700,7 +704,7 @@ mod tests {
             );
             let report = |label: &str, pts: &[super::super::TrackPoint]| {
                 let t = reported_turns(pts);
-                let mx = t.iter().cloned().fold(0.0f64, f64::max);
+                let mx = t.iter().copied().fold(0.0f64, f64::max);
                 let c60 = t.iter().filter(|x| **x > 60.0).count();
                 let c45 = t.iter().filter(|x| **x > 45.0).count();
                 // 急转的位置：前 su 个点是起步窗口

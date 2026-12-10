@@ -27,6 +27,11 @@ pub const PATH: &str = "/api/v3/getserver/gmttime";
 /// `data` 可能是数字、数字字符串，也可能带秒级时间戳（某些网关版本），
 /// 三种都接受——校时失败不该让整条跑步链失败，但解析错了会整体错位十几分钟，
 /// 所以宁可在这里把形态放宽、把值校验严。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn parse(raw: &str) -> Result<i64, Error> {
     let v: Value = serde_json::from_str(raw)
         .map_err(|e| ErrorKind::protocol(format!("校时响应不是 JSON: {e}")))?;
@@ -60,6 +65,11 @@ pub fn parse(raw: &str) -> Result<i64, Error> {
 /// 拉一次服务器时间，返回 `(server_ms, offset_ms)`。
 ///
 /// `offset_ms = 服务器时间（含单程补偿）− 本机时间`，直接加到本机时间上即可。
+///
+/// # Errors
+///
+/// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
+/// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn fetch(client: &Client) -> Result<(i64, i64), Error> {
     let t0 = crate::crypto::envelope::now_ms();
     let raw = client.request(
@@ -75,6 +85,7 @@ pub fn fetch(client: &Client) -> Result<(i64, i64), Error> {
 }
 
 /// 校准后的「现在」（毫秒）。失败时退回本机时钟，由调用方决定是否提示。
+#[must_use]
 pub fn server_now_ms(client: &Client) -> (i64, Option<i64>) {
     match fetch(client) {
         Ok((_, off)) => (crate::crypto::envelope::now_ms() + off, Some(off)),

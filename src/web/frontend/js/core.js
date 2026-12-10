@@ -2,6 +2,17 @@
  * 经 STATIC_ASSETS 静态路由下发。经典 script 按骨架里的引用顺序执行且共享
  * 全局词法作用域：后面文件的顶层语句直接引用这里的绑定（const/let 不提升），
  * 骨架里的引用顺序不能动。 */
+/* 去掉旧书签里的口令参数，避免页面继续携带它。原来是 index.html 头部的
+ * 内联 <script>，改成 CSP `script-src 'self'` 之后内联脚本会被拦，挪到这里
+ * （bundle 在页尾执行，这一步只是一次 URL 清理，不依赖执行时机）。 */
+(() => {
+  const url = new URL(location.href);
+  if (url.searchParams.has('token')) {
+    url.searchParams.delete('token');
+    try { history.replaceState(null, '', url.href); }
+    catch (_) { location.replace(url.href); }
+  }
+})();
 const $ = id => document.getElementById(id);
 /* 地图和 Canvas 上的颜色也要走令牌，但 Leaflet 是把 color 写进 SVG 的属性里，
    那里 var() 不生效，所以在运行期把令牌解析成真实色值再传进去。 */
@@ -178,7 +189,9 @@ $('rMode').onchange = () => {
   } else {
     setDrawMode(false);
     if (v === 'stadium') {
-      setOut('已切到操场绕圈：算法按道次生成标准跑道');
+      setOut('已切到操场绕圈：按服务端点位编号生成');
+    } else if (v === 'stadium_spatial') {
+      setOut('已切到空间顺序：沿操场周围的点位顺序绕圈；需在线预演，成绩可能受点位顺序规则影响');
     } else {
       setOut('已切到自动规划：算法按围栏和点位算路线');
     }
@@ -284,8 +297,11 @@ $('planBtn').onclick = async () => {
       })
     });
     setOut('');
-    const modeTxt = r.mode === 'stadium' ? `操场第 ${r.lane} 道`
-      : (r.mode === 'draw' ? '手绘轨迹' : '自由路线');
+    const modeTxt = {
+      free: '自由路线', draw: '手绘轨迹',
+      stadium: '操场绕圈（点位编号）',
+      stadium_spatial: '操场绕圈（空间顺序）'
+    }[$('rMode').value] || '自由路线';
     const acTxt = r.stepAutocorr != null
       ? `${r.stepAutocorr.toFixed(3)} ${r.stepAutocorr < 0.1 ? '(偏低)' : '(正常)'}`
       : '-';
@@ -302,6 +318,9 @@ $('planBtn').onclick = async () => {
     const fenceHtml = r.fence
       ? `<div class="kv"><span>围栏</span><b class="${r.fence.fallback ? 'warn' : 'ok'}">${esc(r.fence.name)}${r.fence.fallback ? `（兜底 ${Math.round(r.fence.distance)}m）` : ''}</b></div>`
       : '<div class="kv"><span>围栏</span><b class="warn">未取到</b></div>';
+    const spatialNote = $('rMode').value === 'stadium_spatial'
+      ? '<div class="msg warn">空间顺序可能与服务端点位编号顺序不同；请核对预演地图与结果。</div>'
+      : '';
     const cpHtml = r.checkpointTotal != null
       ? `<div class="kv"><span>打卡点</span><b class="${r.checkpointPassed === r.checkpointTotal ? 'ok' : 'err'}">${r.checkpointPassed || 0} / ${r.checkpointTotal} 经过</b></div>`
       : '';
@@ -309,6 +328,7 @@ $('planBtn').onclick = async () => {
       <div class="kv"><span>模式</span><b>${r.online ? '已连服务端' : '本地合成'} · ${modeTxt}</b></div>
       ${fenceHtml}
       ${cpHtml}
+      ${spatialNote}
       ${policyHtml}
       <div class="kv"><span>实际里程</span><b>${r.actualLength} m</b></div>
       <div class="kv"><span>轨迹点数</span><b>${r.pointCount}</b></div>
@@ -320,7 +340,7 @@ $('planBtn').onclick = async () => {
         // 实际走的支路。请求里选「操场绕圈」不代表真绕成操场——打卡点不像
         // 操场时算法会退回路线规划，不显示出来用户会以为自己跑的是标准跑道。
         if (!r.trackMode) return '';
-        const m = { stadium: '操场绕圈', route: '围栏路线', draw: '手绘轨迹' }[r.trackMode] || r.trackMode;
+        const m = { stadium: '操场绕圈（点位编号）', stadium_spatial: '操场绕圈（空间顺序）', route: '围栏路线', draw: '手绘轨迹' }[r.trackMode] || r.trackMode;
         const warn = r.stadiumFallback;
         return `<div class="kv"><span>实际路线</span><b class="${warn ? 'err' : 'ok'}">${esc(m)}${warn ? '（操场判定失败，已退回路线规划）' : ''}</b></div>`;
       })()}
