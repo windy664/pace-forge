@@ -74,7 +74,7 @@ export function LeafletMap({
     );
     const satGroup = L.layerGroup([satImg, satLbl]);
 
-    normal.addTo(map);
+    satGroup.addTo(map);
     L.control.layers({ 标准底图: normal, 卫星影像: satGroup }).addTo(map);
 
     const group = L.layerGroup().addTo(map);
