@@ -217,14 +217,35 @@ pub(super) fn try_stadium_track(
     ));
 
     let mut pts = crate::track::campus_oval_track((cx, cy), &spec, sample_step_m, seed);
+    snap_oval_to_checkpoints(&mut pts, cps, sample_step_m, log);
 
-    // 打卡点吸附：四角点真实椭圆天然就在 20m 内；「田径场中」这种在椭圆
-    // 内部的点可能差得远，用余弦渐变把一小段整体拉过去，形成柔和外凸，
-    // 不戳尖刺（硬吸附会在轨迹上留下一个尖角）。
-    //
-    // 注意：被吸附的点位离跑道有多远，轨迹就凹进去多深——点位在场地正中
-    // 的话轨迹必然穿进内场一段，这是「必须经过打卡点」的代价，不是跑偏。
-    // 吸附了几个、最远多远，都打进日志，用户反馈贴日志就能定位。
+    if !stadium_cp_fits(&pts, cps, log) {
+        return stadium_loop_track(cps, fence, distance_m, sample_step_m, seed, log);
+    }
+    // 椭圆绕圈的首次经过序 = 点位在环上的**环序**。服务端判「按顺序通过
+    // 所有点位」用的是**它自己下发的点位数组序**，两套顺序不一致的场子，
+    // 椭圆绕圈不管往哪转都是乱序（实测某校数组序 1→4→5→2→3，环序
+    // 1→2→3→4→5）。这种场子椭圆根本满足不了「按顺序通过所有点位」，
+    // 改走样条环（按数组序穿过全部点位）。
+    if !stadium_point_order_ok(&pts, cps, STADIUM_ORDER_RADIUS_OVAL_M, log) {
+        return stadium_loop_track(cps, fence, distance_m, sample_step_m, seed, log);
+    }
+    Some(pts)
+}
+
+/// 打卡点吸附：四角点真实椭圆天然就在 20m 内；「田径场中」这种在椭圆
+/// 内部的点可能差得远，用余弦渐变把一小段整体拉过去，形成柔和外凸，
+/// 不戳尖刺（硬吸附会在轨迹上留下一个尖角）。
+///
+/// 注意：被吸附的点位离跑道有多远，轨迹就凹进去多深——点位在场地正中
+/// 的话轨迹必然穿进内场一段，这是「必须经过打卡点」的代价，不是跑偏。
+/// 吸附了几个、最远多远，都打进日志，用户反馈贴日志就能定位。
+fn snap_oval_to_checkpoints(
+    pts: &mut [(f64, f64)],
+    cps: &[Checkpoint],
+    sample_step_m: f64,
+    log: &mut Log,
+) {
     let mut snap_n = 0usize;
     let mut snap_max = 0.0f64;
     for c in cps {
@@ -258,22 +279,97 @@ pub(super) fn try_stadium_track(
             pts[idx].1 += dlng * wgt;
         }
     }
-
-    // 吸附统计 + 复核：吸附详情让「轨迹为什么穿进内场」可从日志诊断；
-    // 还有打卡点够不着（>45m）就放弃操场形状，回退路线规划。
     if snap_n > 0 {
         log(&format!(
             "[track] {snap_n} 个打卡点距跑道 >16m，已吸附（最远 {snap_max:.0}m，轨迹在该处凹向点位）"
         ));
     }
+}
+
+/// 从高德卫星影像识别跑道外沿，再按识别出的中心/朝向/尺寸铺圈。
+///
+/// 只在用户明确选了操场时调用。识别失败（瓦片不可用、画面里没有椭圆环、
+/// 识别出的形状放不下打卡点）返回 `None`，调用方回退到打卡点几何反推。
+pub(super) fn satellite_stadium_track(
+    cps: &[Checkpoint],
+    fence: &[(f64, f64)],
+    distance_m: f64,
+    sample_step_m: f64,
+    seed: u64,
+    log: &mut Log,
+) -> Option<Vec<(f64, f64)>> {
+    if cps.len() < 3 {
+        return None;
+    }
+    let center_lat = cps.iter().map(|c| c.lat).sum::<f64>() / cps.len() as f64;
+    let center_lng = cps.iter().map(|c| c.lng).sum::<f64>() / cps.len() as f64;
+    let (glat, glng) = crate::api::coord::bd09_to_gcj02(center_lat, center_lng);
+
+    log("[track] 卫星识别跑道：拉取高德卫星瓦片…");
+    let fit = match crate::track::satellite::detect_around(glat, glng, 160.0) {
+        Ok(Some(fit)) => fit,
+        Ok(None) => {
+            log("[track] 卫星画面里没有识别到椭圆跑道，按打卡点几何反推");
+            return None;
+        }
+        Err(e) => {
+            log(&format!("[track] 卫星瓦片不可用（{e}），按打卡点几何反推"));
+            return None;
+        }
+    };
+    // 打卡点必须真的围绕这块跑道。「选了操场但点位散在校园各处」的场子，
+    // 卫星图里可能恰好有一块别处的操场；直接沿用会把自由路线改成绕那块
+    // 跑道，必须在这里拦掉，交回几何反推去判「不像操场」。
+    let (mut near, mut total) = (0usize, 0usize);
+    let (klat, klng) = (
+        crate::track::geo::m_per_deg_lat(fit.center_lat),
+        crate::track::geo::m_per_deg_lng(fit.center_lat),
+    );
+    for c in cps {
+        let (clat, clng) = crate::api::coord::bd09_to_gcj02(c.lat, c.lng);
+        let dx = (clng - fit.center_lng) * klng;
+        let dy = (clat - fit.center_lat) * klat;
+        let u = dx * fit.heading.cos() + dy * fit.heading.sin();
+        let v = -dx * fit.heading.sin() + dy * fit.heading.cos();
+        let q = (u / (fit.outer_major_m / 2.0)).hypot(v / (fit.outer_minor_m / 2.0));
+        total += 1;
+        // q<1 是场内的打卡点（「田径场中」就在内场），q 略大于 1 是
+        // 落在跑道外沿点位；只有明显跑出这块场子才算不相关。
+        if q <= 1.35 {
+            near += 1;
+        }
+    }
+    if near * 5 < total * 4 {
+        log(&format!(
+            "[track] 卫星识别到跑道，但只有 {near}/{total} 个打卡点落在跑道附近，按打卡点几何反推"
+        ));
+        return None;
+    }
+
+    let (blat, blng) = crate::api::coord::gcj02_to_bd09(fit.center_lat, fit.center_lng);
+    let lap = 2.0 * fit.straight_m + 2.0 * std::f64::consts::PI * fit.radius_m;
+    log(&format!(
+        "[track] 卫星识别跑道：外框 {:.0}×{:.0}m、铺装 {:.1}m、朝向 {:.0}° → 直道 {:.0}m 半径 {:.1}m（单圈 {:.0}m）",
+        fit.outer_major_m,
+        fit.outer_minor_m,
+        fit.width_m,
+        fit.heading.to_degrees(),
+        fit.straight_m,
+        fit.radius_m,
+        lap
+    ));
+    let spec = crate::track::OvalSpec {
+        straight: fit.straight_m,
+        radius: fit.radius_m,
+        heading: fit.heading,
+        laps: (distance_m / lap).max(1.0),
+    };
+    let mut pts = crate::track::campus_oval_track((blat, blng), &spec, sample_step_m, seed);
+    snap_oval_to_checkpoints(&mut pts, cps, sample_step_m, log);
+
     if !stadium_cp_fits(&pts, cps, log) {
         return stadium_loop_track(cps, fence, distance_m, sample_step_m, seed, log);
     }
-    // 椭圆绕圈的首次经过序 = 点位在环上的**环序**。服务端判「按顺序通过
-    // 所有点位」用的是**它自己下发的点位数组序**，两套顺序不一致的场子，
-    // 椭圆绕圈不管往哪转都是乱序（实测某校数组序 1→4→5→2→3，环序
-    // 1→2→3→4→5）。这种场子椭圆根本满足不了「按顺序通过所有点位」，
-    // 改走样条环（按数组序穿过全部点位）。
     if !stadium_point_order_ok(&pts, cps, STADIUM_ORDER_RADIUS_OVAL_M, log) {
         return stadium_loop_track(cps, fence, distance_m, sample_step_m, seed, log);
     }

@@ -4,7 +4,9 @@
 //! 并把结果交出来，降级规则集中在 `plan_stage`。
 
 use super::route::{try_route_on_roads, try_route_on_tiles};
-use super::stadium::{should_try_stadium, stadium_spatial_track, try_stadium_track};
+use super::stadium::{
+    satellite_stadium_track, should_try_stadium, stadium_spatial_track, try_stadium_track,
+};
 use super::{Log, RunParams, StadiumOrder};
 use crate::api::client::Client;
 use crate::api::fence::{self, FencePick};
@@ -339,7 +341,12 @@ pub(super) fn plan_stage(
         let got = if spatial_order {
             stadium_spatial_track(&cps, &fence_ring, p.distance_m, p.sample_step_m, seed0, log)
         } else {
-            try_stadium_track(&cps, &fence_ring, p.distance_m, p.sample_step_m, seed0, log)
+            // 优先用卫星影像量跑道外沿；识别不到或放不下打卡点时再按
+            // 打卡点几何反推，两条路都不成才会退回路线规划。
+            satellite_stadium_track(&cps, &fence_ring, p.distance_m, p.sample_step_m, seed0, log)
+                .or_else(|| {
+                    try_stadium_track(&cps, &fence_ring, p.distance_m, p.sample_step_m, seed0, log)
+                })
         };
         if spatial_order && got.is_none() {
             return Err(ErrorKind::fence(

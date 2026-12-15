@@ -50,6 +50,7 @@ pub mod preflight;
 pub mod replay;
 pub mod replay_data;
 pub mod roadnet;
+pub mod satellite;
 pub mod simulate;
 pub mod spline;
 pub mod stadium;

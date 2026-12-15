@@ -93,7 +93,7 @@ md-5 = "0.11"
 sha1 = "0.11"
 sha2 = "0.11"
 # 极验缺口识别（只编 PNG，避免拖入整套图片编解码）
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 base64 = "0.22"
 # PACE_EXTRA_CA 追加信任根时，仍要带上公共 CA 根（ureq 默认就是这套）
 # 系统证书存储（Windows cert store / macOS / Linux ca-bundle）。根库取

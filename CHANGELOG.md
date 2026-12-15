@@ -14,6 +14,7 @@
 
 ### 新增
 
+- **[行为变化]** 操场绕圈优先用卫星影像识别跑道：拉取打卡点周围 z18 高德卫星瓦片，按红色/蓝色铺装掩膜找整圈椭圆环，经连通域、主轴、椭圆残差与内场校验后直接量出跑道中心、朝向、外沿尺寸，再按第 1 道铺圈。卫星不可用、画面里没有跑道、或打卡点不围绕跑道时，退回原来的打卡点几何反推；「空间环序」不受影响。`tests/live_satellite.rs` 提供真实瓦片的离线验收入口。
 - **[行为变化]** 网页控制台整套换成 React（`web/src`，React 19 + React Router + TanStack Query + Tailwind v4），直接采用 [@Lvaxy-dup](https://github.com/Lvaxy-dup) fork 的实现（提交 `ce8eb28`，MIT），不再逐块改原来的 Vue 界面。新增总览、记录审计、智能配参、批量自动机型等页面；主干原有的定时计划能力补了一个同风格的「定时计划」页，桌面外壳（缩放/刷新快捷键）保留。旧的 `src/web/frontend` 与 `web/test` 删除，前端测试改到 `web/test`（vitest + jsdom）。
 - 后端补齐控制台所需接口：`/api/overview`、`/api/gmttime`、`/api/submissions`、`/api/audit`、`/api/ai/*`、`/api/recommend`（智能配参）、`/api/device/auto`（按机型库批量分配机型，只改 `cpuModel`、不动 `device_id`）。非 `/api/` 的 GET 回落首页，刷新子页面不再 404。
 - 内置定时任务：每个账号一条计划，按槽位（提交时刻）串行提交，相邻两次间隔默认 5 分钟；「一键分散」按学校时段与时长区间计算槽位，另有干跑开关、立即执行、今日跳过与按历史重采样。计划与当日状态分别保存在 `schedule.json` 与 `schedule-state.json`，状态只保留最近 14 天。
