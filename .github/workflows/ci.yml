@@ -19,28 +19,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # 前端构建门（#86，@AptS-1547 建议的 nodejs 生态）：bun + vite 重新构建，
+  # 前端构建门（#86，@AptS-1547 建议的 nodejs 生态）：pnpm + vite 重新构建，
   # 并钉住「提交的 web/dist == 源构建产物」。dist 随仓库提交是为了让没装
-  # bun 的人也能 cargo build（include_bytes! 嵌入）；一致性由这条门保证。
+  # 没装包管理器的人也能 cargo build（include_bytes! 嵌入）；一致性由这条门保证。
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - uses: oven-sh/setup-bun@v2
+      # 版本由 web/package.json 的 packageManager 指定，CI 与本地用同一个 pnpm。
+      - uses: pnpm/action-setup@v4
         with:
-          bun-version: 1.3.3
-      - name: 缓存 bun 安装目录
-        uses: actions/cache@v4
+          package_json_file: web/package.json
+      # jsdom 31 要求 Node >=22.22；测试走 vitest，构建走 vite。
+      - uses: actions/setup-node@v4
         with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: web/pnpm-lock.yaml
       - name: Install（frozen lockfile）
         working-directory: web
-        run: bun install --frozen-lockfile
+        run: pnpm install --frozen-lockfile
       - name: Build（vite；esbuild 解析兼作语法门）
         working-directory: web
-        run: bun run build
+        run: pnpm run build
+      - name: 行为测试（jsdom）
+        working-directory: web
+        run: pnpm run test
+      - name: 静态检查（biome + tsc）
+        working-directory: web
+        run: pnpm run check
       - name: 提交的 dist 必须等于新鲜构建
         run: |
           git diff --exit-code -- web/dist
@@ -56,7 +64,7 @@ jobs:
       # 发布链脚本（package_release / verify_release / check_secrets）是
       # release.yml 的承重墙，改语法改炸了会在发版时才暴露；编译门提前到 CI。
       - name: 发布链脚本编译门
-        run: python3 -m py_compile tools/check_secrets.py tools/package_release.py tools/verify_release.py
+        run: python3 -m py_compile tools/check_secrets.py tools/package_release.py tools/verify_release.py tools/release_notes.py tools/release_preflight.py
       # 扫描器本来就有自测（tools/test_check_secrets.py），但从未进 CI；接上。
       - name: 凭证扫描器自测
         run: python3 -m unittest discover -s tools -p "test_*.py" -v
@@ -66,15 +74,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      # 前端脚本没有编译期检查，`node --check` 是唯一能在合并前抓住语法错误的门。
-      # 代价是一次真实的翻车：boot.js 里一个多余的 `{` 让整个文件解析失败，
-      # 控制台所有按钮静默失灵（#86），而 CI 当时只看 Rust。
-      - name: 前端脚本语法（node --check）
-        run: |
-          set -e
-          for f in src/web/frontend/js/*.js; do
-            node --check "$f"
-          done
+      # 控制台现在是 TypeScript（web/src），语法门由 frontend job 的
+      # tsc + vite 构建承担；这里不再单独跑 node --check。
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # --workspace, not --lib: the byte-level golden payload, the CLI exit
@@ -103,6 +104,35 @@ jobs:
       # 输出有变，先在本地 cargo fmt 再推，不要回退成放行。
       - name: cargo fmt --check（硬门）
         run: cargo fmt --all -- --check
+
+  # 桌面窗口层（`--features desktop`）只在 Windows 发布构建里编，PR 阶段看
+  # 不到——等发版那次才第一次编译主平台的界面入口。这里用 Windows GNU 目标
+  # 做类型检查（不链接、不需要 mingw 运行库），错误在 PR 阶段就暴露，成本约 2 分钟。
+  desktop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      # target 必须装到 rust-toolchain.toml 钉住的那个版本上：不带 toolchain
+      # 参数时 dtolnay 装到默认 stable，cargo 却按文件切到钉死版本，于是
+      # `can't find crate for core`。
+      - name: Read pinned toolchain
+        run: echo "RUST_TOOLCHAIN=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: desktop-check
+      # ring 带 C 源码，gnu 目标的构建脚本要用 mingw 的 gcc；`cargo check` 不链接，
+      # 装编译器就够了，不需要完整的 windows 交叉工具链。
+      - name: Install mingw-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes gcc-mingw-w64-x86-64
+      - name: cargo check（Windows 目标 + desktop）
+        run: cargo check --locked --target x86_64-pc-windows-gnu --features desktop --bins
 
   # 依赖巡检（#38）：RustSec 漏洞 / yanked 直接红，许可与多版本只警告。
   # 配置见 deny.toml。dependabot 的 PR 必须过这一关再人工核。

@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub(crate) mod accounts;
+pub(crate) mod backup;
 pub(crate) mod map_data;
 pub(crate) mod meta;
 pub(crate) mod records;

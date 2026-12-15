@@ -457,7 +457,7 @@ pub fn load_local_blockers() -> Vec<Vec<(f64, f64)>> {
 }
 
 /// 同上，但 HOME 基目录由调用方指定（测试注入隔离目录用）。
-fn load_local_blockers_in(base: &std::path::Path) -> Vec<Vec<(f64, f64)>> {
+pub(crate) fn load_local_blockers_in(base: &std::path::Path) -> Vec<Vec<(f64, f64)>> {
     let path = blockers_path_in(base);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Vec::new();
@@ -497,7 +497,10 @@ pub fn save_local_blockers(polys: &[Vec<(f64, f64)>]) -> Result<(), Error> {
 /// 同上，但 HOME 基目录由调用方指定。
 ///
 /// 首次运行（`~/.pace-forge/` 还不存在）时由 `write_file_private` 建目录。
-fn save_local_blockers_in(base: &std::path::Path, polys: &[Vec<(f64, f64)>]) -> Result<(), Error> {
+pub(crate) fn save_local_blockers_in(
+    base: &std::path::Path,
+    polys: &[Vec<(f64, f64)>],
+) -> Result<(), Error> {
     let path = blockers_path_in(base);
     let body = serde_json::json!({
         "polys": polys

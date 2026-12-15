@@ -46,7 +46,8 @@ pub(crate) fn handle_login(
         }
     }
 
-    let mut client = Client::new(DeviceProfile::default());
+    // 登录前已知手机号，用它作作用域，登录与提交使用同一台设备。
+    let mut client = Client::new(DeviceProfile::for_account(&username));
     match login(&mut client, &username, &password) {
         Ok(LoginOutcome::Ok(profile)) => {
             let mut st = lock_state(&state);
@@ -68,7 +69,7 @@ pub(crate) fn handle_login(
                 acc.last_submit_ms = old.last_submit_ms;
             }
             st.book.upsert(acc);
-            st.apply_login(&id, &profile);
+            st.apply_login(&id, &profile, true);
             json_ok(request, json!(profile))
         }
         Ok(LoginOutcome::NeedCaptcha { uuid, message }) => {

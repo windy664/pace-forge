@@ -31,8 +31,10 @@ fn normal_sample(rng: &mut impl rand::RngExt) -> f64 {
 fn parse_cad_coeffs(intercept: Option<f64>, slope: Option<f64>) -> (f64, f64) {
     // 值的**语法**校验交给配置层（`parse_cad_coefficient`，非法值在启动时报错）；
     // 这里只挡非有限数——配置也能被程序注入，那条路没有语法校验。
+    // 默认 (65.4, 37.4)：2026-12 设备实测标定（见 `gait` 文档），老设备口径
+    // 用 PACE_CAD_INTERCEPT=34.4 / PACE_CAD_SLOPE=44.5 恢复。
     let pick = |raw: Option<f64>, default: f64| raw.filter(|v| v.is_finite()).unwrap_or(default);
-    (pick(intercept, 34.4), pick(slope, 44.5))
+    (pick(intercept, 65.4), pick(slope, 37.4))
 }
 
 /// 步频回归的系数（`cadence = intercept + slope * v`）。
@@ -82,83 +84,48 @@ pub struct Gait {
 
 /// 按当前速度与疲劳系数推出步态组合，恒等式 `v = cadence/60 * stride` 必须成立。
 ///
-/// 步频公式来自 4 条真实跑步记录的线性回归：`cadence = 34.4 + 44.5 * v`，
-/// 拟合误差 ≤2 步/分。
+/// 步频公式来自真实记录的线性回归：`cadence = intercept + slope * v`。
 ///
-/// | 配速 | 实测步频 | 公式预测 |
+/// **当前默认系数（65.4 / 37.4）来自 2026-12 设备的实测标定**（fork 重标），
+/// 过一次（9'50"/km 处 129 步/分、步幅 0.79m）：
+///
+/// | 配速 | 实测（截图） | 公式预测 |
 /// |------|---------|---------|
-/// | 5:31/km (3.02 m/s) | 170 | 169 |
-/// | 6:40/km (2.50 m/s) | 144 | 146 |
-/// | 7:02/km (2.37 m/s) | 139 | 140 |
-/// | 8:19/km (2.00 m/s) | 125 | 124 |
+/// | 9'50"/km (1.70 m/s) | 129 | 129 |
+/// | 全场最小 (≈0.9 m/s) | 106 | 99 |
+/// | 全场最大 (≈4.0 m/s 冲刺) | 220 | 215 |
 ///
-/// 常见的旧公式 `150 + 12v` 在 6:40/km 会给出 180 步/分，比实测高 36 步，
-/// 而且形态是「步频主导」；真实数据是**步幅主导**——慢配速时步频掉得更多。
+/// 旧默认（34.4 / 44.5）来自另一台设备的 4 条记录（2.0 m/s → 125），
+/// 在 1.7 m/s 只给出 110 步/分、步幅被等式推到 0.93m——与 2026-12 设备的
+/// 129 / 0.79m 明显不符。两台设备的计步口径不同，按新设备重标；
+/// 老设备的口径仍可用 `PACE_CAD_INTERCEPT=34.4` / `PACE_CAD_SLOPE=44.5` 恢复。
 ///
-/// 回归的下界是 2.0 m/s（8:19/km）。**低于它不许外推**：拿回归去算
-/// 12:00/km（1.39 m/s）会给出 96 步/分，被 100 的下限一夹，步频整段压成
-/// 100~112 的平带，步幅又被等式反推到 0.77m——issue #7 实测对比里正好
-/// 就是这两个数（真机步频 179、步幅 0.47m）。慢速走跑的实测形态是
-/// 「步频顶在 175~185 一带、步幅随速度缩」：1.40 m/s 步幅 0.47m（#7 真机），
-/// 2.0 m/s 步幅 0.96m（回归端点），中间两段线性接起来；1.40 以下步频近似
-/// 恒定、步幅继续缩。端点上 2.0 m/s 恰好回到回归值 125，两段连续。
+/// 全程一个统一公式，不再分「回归段 / 慢速段」：真机在走跑交替的全 speeds
+/// 区间里步频都跟速度线性走，步幅由等式 `v = cadence/60 × stride` 反解；
+/// 步幅越界（<0.5m 慢走 / >1.7m 冲刺）时反解步频保持等式成立——慢走段
+/// 步频因此自然下降（计步器口径：慢走少计步、步幅不缩到厘米级）。
 pub const GAIT_REGRESSION_FLOOR_MPS: f64 = 2.0;
 
-/// 按速度（m/s）和疲劳度（0~1）给出步频与步幅；
-/// 低于 [`GAIT_REGRESSION_FLOOR_MPS`] 走慢速分支，不外推回归。
+/// 按速度（m/s）和疲劳度（0~1）给出步频与步幅；恒等式始终成立。
 #[must_use]
 pub fn gait(v: f64, fatigue: f64) -> Gait {
-    if v >= GAIT_REGRESSION_FLOOR_MPS {
-        let (intercept, slope) = cad_coeffs();
-        let target_cad = (intercept + slope * v) * (1.0 - 0.05 * fatigue);
-        let mut cadence = target_cad.clamp(100.0, 210.0);
-        let mut stride = if cadence > 0.0 {
-            v * 60.0 / cadence
-        } else {
-            0.0
-        };
-
-        // 步幅越界时反解步频，保持等式成立
-        if stride > 1.7 || stride < 0.5 {
-            stride = stride.clamp(0.5, 1.7);
-            cadence = v * 60.0 / stride;
-        }
-        Gait { cadence, stride }
+    let (intercept, slope) = cad_coeffs();
+    let target_cad = (intercept + slope * v) * (1.0 - 0.05 * fatigue);
+    let mut cadence = target_cad.clamp(100.0, 210.0);
+    let mut stride = if cadence > 0.0 {
+        v * 60.0 / cadence
     } else {
-        // 慢速走跑段（见上面的锚点说明）。上端锚在回归于 2.0 的取值上
-        // （123.4 步/分 → 步幅 0.973m），保证两侧连续；下端锚 1.40 →
-        // 0.47m（#7 真机实测）。1.40 以下步频近似恒定、步幅随速度缩。
-        //
-        // 端点步幅跟着回归系数走：配了 `PACE_CAD_*` 就按新系数重算端点，
-        // 否则快慢两段在 2.0 m/s 处会断开。默认系数下端点仍取原来的
-        // 0.9733（**逐字节不变**）。
-        let (intercept, slope) = cad_coeffs();
-        let anchor_stride =
-            if (intercept - 34.4).abs() < f64::EPSILON && (slope - 44.5).abs() < f64::EPSILON {
-                0.9733
-            } else {
-                (GAIT_REGRESSION_FLOOR_MPS * 60.0 / (intercept + slope * GAIT_REGRESSION_FLOOR_MPS))
-                    .clamp(0.5, 1.2)
-            };
-        let stride0 = if v >= 1.40 {
-            0.47 + (v - 1.40) * (anchor_stride - 0.47) / (2.0 - 1.40)
-        } else {
-            0.47 * v / 1.40
-        }
-        .clamp(0.0, anchor_stride);
-        // 步频下限只防退化（v→0 时步幅缩到 0、等式仍成立），不再夹 100：
-        // 慢跑真机步频 179，夹 100 会把它打平成一条 100 出头的直线。
-        let mut cadence = (v * 60.0 / stride0.max(1e-9)) * (1.0 - 0.05 * fatigue);
-        if cadence < 60.0 {
-            cadence = 60.0;
-        }
-        let stride = if cadence > 0.0 {
-            v * 60.0 / cadence
-        } else {
-            0.0
-        };
-        Gait { cadence, stride }
+        0.0
+    };
+
+    // 步幅越界时反解步频，保持等式成立。下界 0.5m 同时承担「慢走计步
+    // 口径」：0.9 m/s 以下步幅按 0.5m 封底，步频随速度线性掉（真机
+    // 慢走段步频显示 106+、步幅 ≥0.54m，正是这个形态）。
+    if stride > 1.7 || stride < 0.5 {
+        stride = stride.clamp(0.5, 1.7);
+        cadence = (v * 60.0 / stride).max(30.0);
     }
+    Gait { cadence, stride }
 }
 
 /// 由速度与疲劳度取步幅（米）。
@@ -228,14 +195,13 @@ pub fn ou_cadence_series(
 mod tests {
     use super::*;
 
-    /// 步频必须匹配真实记录，而不是旧的 `150 + 12v`。
+    /// 步频必须匹配真实记录（2026-12 设备标定），而不是旧的 `150 + 12v`。
     #[test]
     fn cadence_matches_real_records() {
         for (pace_s, want) in [
-            (331.0, 170.0),
-            (400.0, 144.0),
-            (422.0, 139.0),
-            (499.0, 125.0),
+            (590.0, 129.0), // 9'50"/km：2026-12 真机截图均值 129、步幅 0.79m
+            (500.0, 140.0), // 65.4 + 37.4×2.0 = 140.2
+            (331.0, 178.0), // 5'31"/km：65.4 + 37.4×3.02 = 178.2
         ] {
             let v = 1000.0 / pace_s;
             let g = gait(v, 0.0);
@@ -245,11 +211,53 @@ mod tests {
                 g.cadence
             );
             assert!(
-                (0.85..=1.30).contains(&g.stride),
+                (0.60..=1.30).contains(&g.stride),
                 "配速 {pace_s:.0}s/km 步幅 {:.2}m 超出真实跑者区间",
                 g.stride
             );
         }
+    }
+
+    /// 慢走口径（v < 1.0）：步幅 0.5m 封底、步频随速度下降（0.5 m/s → 60
+    /// 步/分一带，真机慢走段步幅 ≥0.54m 且从不出现厘米级步幅）；
+    /// 等式恒成立，且在 1.0 处与回归段连续。
+    #[test]
+    fn walk_cadence_scales_down_below_one_mps() {
+        let g = gait(0.5, 0.0);
+        assert!(
+            (50.0..=70.0).contains(&g.cadence),
+            "0.5 m/s 慢走步频 {:.1}，应落在 60 一带（步幅 0.5m 封底反解）",
+            g.cadence
+        );
+        assert!(
+            (0.49..=0.51).contains(&g.stride),
+            "0.5 m/s 慢走步幅 {:.3}，应封在 0.5m",
+            g.stride
+        );
+        assert!(
+            ((g.cadence / 60.0) * g.stride - 0.5).abs() < 1e-6,
+            "等式被破坏：{:.4} ≠ 0.5",
+            (g.cadence / 60.0) * g.stride
+        );
+        // 连续性：0.999 与 1.001 的步频差不超过 1 步
+        let lo = gait(0.999, 0.0).cadence;
+        let hi = gait(1.001, 0.0).cadence;
+        assert!(
+            (lo - hi).abs() < 1.0,
+            "1.0 处步频不连续：{lo:.1} vs {hi:.1}"
+        );
+        // 新标定锚点：9'50"/km（1.70 m/s）实测 129 步/分、步幅 0.79m
+        let jog = gait(1.70, 0.0);
+        assert!(
+            (126.0..=132.0).contains(&jog.cadence),
+            "1.70 m/s 步频 {:.1} 偏离 129 锚点（2026-12 设备实测）",
+            jog.cadence
+        );
+        assert!(
+            (0.76..=0.82).contains(&jog.stride),
+            "1.70 m/s 步幅 {:.3}m 偏离 0.79m 锚点",
+            jog.stride
+        );
     }
 
     /// 等式约束必须始终成立，否则服务端一除就露馅。
@@ -267,28 +275,28 @@ mod tests {
         }
     }
 
-    /// **默认系数必须逐字节不变**：`PACE_CAD_*` 没设时就是 34.4 / 44.5。
+    /// **默认系数锁定**：`PACE_CAD_*` 没设时就是 65.4 / 37.4（2026-12 设备标定）。
     #[test]
     fn default_coefficients_are_unchanged() {
         let (intercept, slope) = parse_cad_coeffs(None, None);
-        assert_eq!(intercept, 34.4);
-        assert_eq!(slope, 44.5);
+        assert_eq!(intercept, 65.4);
+        assert_eq!(slope, 37.4);
         // 非有限数也回落到默认（配置层会先挡掉语法非法值，这条是程序注入路径的兜底）。
         assert_eq!(
             parse_cad_coeffs(Some(f64::NAN), Some(f64::INFINITY)),
-            (34.4, 44.5)
+            (65.4, 37.4)
         );
     }
 
     /// 配了系数就用它：步频变高 ⇒ 步幅变短（步幅 = 速度×60/步频）。
     #[test]
     fn coefficients_can_be_overridden() {
-        let (intercept, slope) = parse_cad_coeffs(Some(45.3), Some(44.5));
-        assert_eq!(intercept, 45.3);
+        let (intercept, slope) = parse_cad_coeffs(Some(85.0), Some(44.5));
+        assert_eq!(intercept, 85.0);
         assert_eq!(slope, 44.5);
-        // 默认公式在 2.78 m/s 给 158.1 步/分（步幅 1.055m）；
-        // 标定后 171.1 步/分 ⇒ 步幅 0.975m。
-        let default_cad = 34.4 + 44.5 * 2.78;
+        // 默认公式在 2.78 m/s 给 169.3 步/分（步幅 0.985m）；
+        // 标定后 208.7 步/分 ⇒ 步幅 0.799m。
+        let default_cad = 65.4 + 37.4 * 2.78;
         let calibrated_cad = intercept + slope * 2.78;
         assert!(calibrated_cad > default_cad);
         assert!(2.78 * 60.0 / calibrated_cad < 2.78 * 60.0 / default_cad);
@@ -306,19 +314,19 @@ mod tests {
         }
     }
 
-    /// 慢速走跑段的锚点：12:00/km 实测步频 179、步幅 0.47m（issue #7 真机）。
-    /// 回归外推在这里是错的：会给出 96 步/分、被下限夹成 100 出头的平线。
+    /// 慢速走跑段的口径：步幅 0.5m 封底（计步器慢走少计步的显示口径），
+    /// 步频随速度线性下降。9'50" 锚点（1.70 m/s → 129 / 0.79m）不受影响。
     #[test]
     fn slow_jog_matches_real_anchor() {
         let g = gait(1000.0 / 720.0, 0.0); // 12:00/km = 1.39 m/s
         assert!(
-            (172.0..=185.0).contains(&g.cadence),
-            "12:00/km 步频 {:.1} 应在 179 一带（真机实测），不是 100 出头",
+            (112.0..=122.0).contains(&g.cadence),
+            "12:00/km 步频 {:.1} 应在 117 一带（2026-12 设备标定）",
             g.cadence
         );
         assert!(
-            (0.42..=0.52).contains(&g.stride),
-            "12:00/km 步幅 {:.3}m 应在 0.47 一带（真机实测）",
+            (0.68..=0.74).contains(&g.stride),
+            "12:00/km 步幅 {:.3}m 应在 0.71 一带",
             g.stride
         );
         // 等式：步频×步幅必须能还原速度
@@ -326,23 +334,24 @@ mod tests {
         assert!((back - 1000.0 / 720.0).abs() < 1e-9, "等式被破坏：{back}");
     }
 
-    /// 慢速分支与标定区间在 2.0 m/s 端点上连续：8:19/km 实测 125 步/分。
+    /// 慢走口径：0.45 m/s 时步幅封在 0.5m、步频随之下降（真机慢走段
+    /// 步幅 ≥0.54m、从不出现厘米级步幅）。
     #[test]
-    fn slow_branch_continuous_at_regression_floor() {
-        let below = gait(2.0 - 1e-9, 0.0);
-        let at = gait(2.0, 0.0);
+    fn walk_stride_floor_holds() {
+        let g = gait(0.45, 0.0);
         assert!(
-            (below.cadence - at.cadence).abs() < 1.0,
-            "2.0 m/s 两侧步频 {:.1} vs {:.1} 应连续",
-            below.cadence,
-            at.cadence
+            (0.49..=0.51).contains(&g.stride),
+            "慢走步幅 {:.3} 应封在 0.5m",
+            g.stride
         );
-        assert!((at.cadence - 125.0).abs() <= 3.0, "8:19/km 实测 125");
         assert!(
-            (below.stride - at.stride).abs() < 0.05,
-            "2.0 m/s 两侧步幅 {:.3} vs {:.3} 应连续",
-            below.stride,
-            at.stride
+            (40.0..=70.0).contains(&g.cadence),
+            "慢走步频 {:.1} 应随速度下降",
+            g.cadence
+        );
+        assert!(
+            ((g.cadence / 60.0) * g.stride - 0.45).abs() < 1e-6,
+            "等式被破坏"
         );
     }
 

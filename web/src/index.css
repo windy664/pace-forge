@@ -1,0 +1,195 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:is(.dark *));
+
+/* =====================================================================
+   pace-forge 设计令牌系统：灰画布 + 白卡浮层 + 翡翠绿唯一主状态色
+   ===================================================================== */
+
+:root {
+  --canvas: #f7f8fa;
+  --surface: #ffffff;
+  --subtle: #f1f3f5;
+  --ink: #0f1115;
+  --muted: #6b7280;
+  --border: #e6e7eb;
+  --border-strong: #d1d5db;
+
+  --primary: #111318;
+  --primary-fg: #ffffff;
+  --primary-hover: #262932;
+
+  --brand: #10b981;
+  --brand-soft: #ecfdf5;
+  --brand-text: #047857;
+  --brand-border: #a7f3d0;
+
+  --warn: #d97706;
+  --warn-soft: #fffbeb;
+  --warn-text: #92400e;
+  --warn-border: #fde68a;
+
+  --danger: #e11d48;
+  --danger-soft: #fff1f2;
+  --danger-text: #9f1239;
+  --danger-border: #fecdd3;
+
+  --info: #2563eb;
+  --info-soft: #eff6ff;
+  --info-text: #1d4ed8;
+  --info-border: #bfdbfe;
+
+  --shadow-sheet: 0 1px 2px 0 rgb(15 17 21 / 0.04), 0 16px 36px -20px rgb(15 17 21 / 0.12);
+  --shadow-card: 0 1px 2px 0 rgb(15 17 21 / 0.04);
+}
+
+.dark {
+  --canvas: #0e1015;
+  --surface: #161922;
+  --subtle: #1e222d;
+  --ink: #ededf0;
+  --muted: #8e939c;
+  --border: #262b36;
+  --border-strong: #363c49;
+
+  --primary: #f4f5f7;
+  --primary-fg: #0e1015;
+  --primary-hover: #ffffff;
+
+  --brand: #34d399;
+  --brand-soft: #052e24;
+  --brand-text: #6ee7b7;
+  --brand-border: #065f46;
+
+  --warn: #fbbf24;
+  --warn-soft: #2d1d05;
+  --warn-text: #fcd34d;
+  --warn-border: #92400e;
+
+  --danger: #fb7185;
+  --danger-soft: #2d0a13;
+  --danger-text: #fda4af;
+  --danger-border: #9f1239;
+
+  --info: #60a5fa;
+  --info-soft: #10203a;
+  --info-text: #93c5fd;
+  --info-border: #1e3a8a;
+
+  --shadow-sheet: 0 1px 2px 0 rgb(0 0 0 / 0.35), 0 18px 40px -20px rgb(0 0 0 / 0.55);
+  --shadow-card: 0 1px 2px 0 rgb(0 0 0 / 0.25);
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: var(--border);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+  }
+
+  html {
+    color-scheme: light;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: var(--canvas);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+}
+
+.font-mono-num {
+  font-family: ui-monospace, "JetBrains Mono", "SF Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.thin-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.thin-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.thin-scrollbar::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted) 32%, transparent);
+  border-radius: 999px;
+}
+
+.thin-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+}
+
+.pulse-dot {
+  animation: pulse-ring 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+@keyframes pulse-ring {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.88);
+  }
+}
+
+.leaflet-container {
+  background: var(--subtle);
+  font-family: inherit;
+  z-index: 1;
+}
+
+.dark .leaflet-tile-pane {
+  filter: brightness(0.86) contrast(1.04) saturate(0.9);
+}
+
+.anchor-marker {
+  pointer-events: none;
+}
+
+.anchor-cross {
+  width: 20px;
+  height: 20px;
+  margin: 0 auto;
+  position: relative;
+}
+
+.anchor-cross::before,
+.anchor-cross::after {
+  content: "";
+  position: absolute;
+  background: #f59e0b;
+  box-shadow: 0 0 3px rgba(0, 0, 0, 0.75);
+}
+
+.anchor-cross::before {
+  left: 9px;
+  top: 0;
+  width: 2px;
+  height: 20px;
+}
+
+.anchor-cross::after {
+  top: 9px;
+  left: 0;
+  width: 20px;
+  height: 2px;
+}

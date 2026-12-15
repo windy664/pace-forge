@@ -1,0 +1,98 @@
+name: Android
+
+# 手机本地跑服务端：Rust 二进制交叉编译成 libpace_forge.so，由 WebView 壳启动。
+# 产物只作为构建 artifact，暂不挂到 release。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - 'src/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一分支连推时只跑最后一次，别让旧提交占着 runner。
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Resolve the Android SDK and NDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          test -d "$SDK" || { echo "::error::Android SDK not found at $SDK"; exit 1; }
+          NDK="${ANDROID_NDK_HOME:-$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1)}"
+          test -n "$NDK" || { echo "::error::Android NDK not found under $SDK/ndk"; exit 1; }
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+          echo "NDK: $NDK"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build the server for arm64 and x86_64
+        run: |
+          set -euo pipefail
+          cargo ndk -t arm64-v8a -t x86_64 build --locked --release --bin pace-forge
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/jniLibs/x86_64
+          cp target/aarch64-linux-android/release/pace-forge \
+             android/app/src/main/jniLibs/arm64-v8a/libpace_forge.so
+          cp target/x86_64-linux-android/release/pace-forge \
+             android/app/src/main/jniLibs/x86_64/libpace_forge.so
+          file android/app/src/main/jniLibs/*/libpace_forge.so
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build the APK
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c "import tomllib;print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])")
+          gradle -p android assembleRelease --no-daemon \
+            -PversionName="$VERSION" -PversionCode="${{ github.run_number }}"
+
+      - name: Check the APK carries both ABIs and a signature
+        run: |
+          set -euo pipefail
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libpace_forge.so'
+          unzip -l "$APK" | grep -q 'lib/x86_64/libpace_forge.so'
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "$APK" | head -5
+          ls -lh "$APK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pace-forge-apk-${{ github.sha }}
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error

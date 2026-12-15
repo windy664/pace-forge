@@ -5,7 +5,14 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+  # 手动入口：填 release_tag 才发版，留空只出包（以前为了「打包不发版」
+  # 得先停用本工作流再推 tag，容易漏恢复）。
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '要发布的 tag（例如 v0.2.1）；留空只构建产物，不创建 Release'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -22,7 +29,9 @@ env:
 
 defaults:
   run:
-    shell: pwsh
+    # 经过统一入口：pwsh 默认不会因外部命令非零失败，漏写一处
+    # `if ($LASTEXITCODE -ne 0)` 就是假绿。包装脚本打开严格模式再执行本步脚本。
+    shell: pwsh -NoProfile -File .github/scripts/pwsh-strict.ps1 {0}
 
 jobs:
   version:
@@ -43,6 +52,13 @@ jobs:
             python tools/package_release.py version
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # tag 已经是远端坐标，这一步只是把「本地该跑的断言」再跑一遍：
+      # 版本号 / 发版说明 / CHANGELOG 与 tag 一致，避免 20 分钟构建完才报 missing。
+      - name: Release preconditions
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python tools/release_preflight.py --tag $env:GITHUB_REF_NAME --ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   build:
     needs: version
@@ -55,6 +71,12 @@ jobs:
         include: ${{ fromJson(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-musl","platform":"linux-x86_64"}]' || '[{"os":"windows-latest","target":"x86_64-pc-windows-msvc","platform":"windows-x86_64"},{"os":"ubuntu-latest","target":"x86_64-unknown-linux-musl","platform":"linux-x86_64"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    # attestation 放在构建 job：签的是刚打包出来的字节，晚一步到 publish 就只能
+    # 证明"我从 artifact 存储里取到的这份是这些字节"，覆盖不到存储那一段。
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     env:
       BUILD_TARGET: ${{ matrix.target }}
       # Apply to the explicit target, including native C code in dependencies.
@@ -85,22 +107,46 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.target }}-${{ env.RUST_TOOLCHAIN }}
-      # 发布二进制嵌入的是新鲜构建的前端产物（与 CI frontend 门同一套 bun/vite）。
-      - uses: oven-sh/setup-bun@v2
+      # 发布二进制嵌入的是新鲜构建的前端产物（与 CI frontend 门同一套 pnpm/vite）。
+      - uses: pnpm/action-setup@v4
         with:
-          bun-version: 1.3.3
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: web/pnpm-lock.yaml
       - name: Build console frontend
         shell: bash
         run: |
           cd web
-          bun install --frozen-lockfile
-          bun run build
+          pnpm install --frozen-lockfile
+          pnpm run build
       # Windows 是主用户平台（#86）：集成测试（golden / CLI 退出码 / crosscheck）
       # 不能只在 Linux 跑。网络探针测试带 #[ignore]，--workspace 离线安全。
       - name: Run workspace tests
         run: cargo test --locked --workspace --target $env:BUILD_TARGET
+      # Windows 产物带桌面窗口（双击 exe 直接出控制台窗口，不经浏览器）。
+      # Linux 不带：窗口层依赖 webkit2gtk，与 musl 静态链接不相容。
       - name: Build release binary
-        run: cargo build --locked --release --target $env:BUILD_TARGET
+        run: |
+          $features = @()
+          if ($env:BUILD_TARGET -eq 'x86_64-pc-windows-msvc') { $features = @('--features', 'desktop') }
+          cargo build --locked --release --target $env:BUILD_TARGET @features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # 签名在打包之前：zip 与安装器里的 exe 必须是签过的那一份。没配正式
+      # 证书时脚本退回一次性自签名，只证明签名链路可用，不消除 SmartScreen。
+      - name: Sign Windows binaries
+        if: runner.os == 'Windows'
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          $exes = @(
+            "target/$env:BUILD_TARGET/release/pace-forge.exe",
+            "target/$env:BUILD_TARGET/release/pace-forge-desktop.exe"
+          )
+          & "$PWD/tools/release/sign_windows.ps1" -Files $exes
       - name: Check Linux static linkage
         if: runner.os == 'Linux'
         run: |
@@ -121,6 +167,65 @@ jobs:
           if ($archives.Count -ne 1) { throw 'Expected exactly one release archive' }
           python tools/verify_release.py $archives[0].FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Windows 额外产出一个安装器：安装向导、开始菜单/桌面快捷方式、控制面板卸载。
+      # 打包内容与 zip 完全一致，所以先解压 zip 当源目录，不复制第二套文件清单。
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          $zip = Get-ChildItem dist -File -Filter '*.zip' | Select-Object -First 1
+          if (-not $zip) { throw 'Expected the Windows zip before building the installer' }
+          Remove-Item dist/staging, dist/unpacked -Recurse -Force -ErrorAction SilentlyContinue
+          Expand-Archive -Path $zip.FullName -DestinationPath dist/unpacked
+          $root = Get-ChildItem dist/unpacked -Directory | Select-Object -First 1
+          Move-Item $root.FullName (Join-Path $PWD 'dist/staging')
+          Remove-Item dist/unpacked -Recurse -Force
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = python tools/package_release.py version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "tools\release\pace-forge.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item dist/staging -Recurse -Force
+          $setup = Get-ChildItem dist -File -Filter '*setup.exe' | Select-Object -First 1
+          if (-not $setup) { throw 'Installer was not produced' }
+          # 安装器也要签：用户双击的就是它。
+          & "$PWD/tools/release/sign_windows.ps1" -Files $setup.FullName
+          $hash = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash *$($setup.Name)" | Set-Content "$($setup.FullName).sha256" -Encoding utf8NoBOM
+      # 装一次、跑一次、卸一次：安装器最容易坏在路径与卸载残留，这两步都验。
+      - name: Verify installer round-trip
+        if: runner.os == 'Windows'
+        run: |
+          $setup = Get-ChildItem dist -File -Filter '*setup.exe' | Select-Object -First 1
+          $target = Join-Path $env:RUNNER_TEMP 'pf-install'
+          Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$target" -Wait
+          if (-not (Test-Path (Join-Path $target 'pace-forge-desktop.exe'))) { throw 'installer did not place the desktop launcher' }
+          if (-not (Test-Path (Join-Path $target 'docs/使用说明.md'))) { throw 'installer did not place the docs' }
+          $version = & (Join-Path $target 'pace-forge.exe') version
+          if ($version -notmatch 'pace-forge \d+\.\d+\.\d+') { throw "installed CLI failed: $version" }
+          Start-Process -FilePath (Join-Path $target 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+          if (Test-Path $target) { throw 'uninstaller left files behind' }
+      # 供应链出处证明：把「这些字节由本仓库本 workflow 本 sha 构建」签进 attestation，
+      # 用户可用 gh attestation verify 校验下载包。签在构建 job，覆盖打包刚结束的时刻。
+      - name: Attest build provenance
+        id: attest
+        # fork 来的 PR 拿不到 OIDC token；用户私有仓库则根本没有这个能力
+        # （"Feature not available for user-owned private repositories"）。
+        # 公开仓库上每一次构建都签。但签名服务（transparency log）会整段时间
+        # 500，那时把「构建成功」判成失败、连带发布起不来，是最差的结果：
+        # 资产本身还有 SHA256SUMS 兜底，所以这一步失败只降级、不阻断。
+        if: github.event_name != 'pull_request' && github.event.repository.visibility == 'public'
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+      - name: Warn when attestation is missing
+        if: steps.attest.outcome == 'failure'
+        shell: bash
+        run: echo "::warning::attestation 未生成（transparency log 不可用），本次只有 SHA256SUMS 兜底；重跑该 job 可补签"
       - name: Upload verified package
         uses: actions/upload-artifact@v7
         with:
@@ -129,65 +234,152 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  publish:
-    needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+
+  android:
+    needs: version
+    # PR 不跑：CI 里已有桌面与测试门，APK 只在 main 与 tag 上出。
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
-      contents: write
-      # provenance attestation 需要 OIDC 与 attestations 写权限。
-      id-token: write
-      attestations: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      RELEASE_TAG: ${{ github.ref_name }}
+      contents: read
     steps:
-      # 必须 checkout：手写发版说明在 `docs/release-notes/<tag>.md`，
-      # 不 checkout 的话工作目录里只有 download-artifact 拉下来的 dist，
-      # `Test-Path` 永远 false，于是每次都退回 --generate-notes。
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Resolve the Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          test -d "$SDK" || { echo "::error::Android SDK not found at $SDK"; exit 1; }
+          NDK="${ANDROID_NDK_HOME:-$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1)}"
+          test -n "$NDK" || { echo "::error::Android NDK not found under $SDK/ndk"; exit 1; }
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+      - name: Read pinned toolchain
+        shell: bash
+        run: echo "RUST_TOOLCHAIN=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-${{ env.RUST_TOOLCHAIN }}
+      - name: Install cargo-ndk
+        run: |
+          cargo install cargo-ndk --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build the server for arm64 and x86_64
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo ndk -t arm64-v8a -t x86_64 build --locked --release --bin pace-forge
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/jniLibs/x86_64
+          cp target/aarch64-linux-android/release/pace-forge \
+             android/app/src/main/jniLibs/arm64-v8a/libpace_forge.so
+          cp target/x86_64-linux-android/release/pace-forge \
+             android/app/src/main/jniLibs/x86_64/libpace_forge.so
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build the APK
+        run: |
+          # versionName 由 build.gradle 自己读 Cargo.toml；只传 versionCode，且走
+          # GitHub 表达式（pwsh 不会替你在原生参数里展开 $env:）。
+          gradle -p android assembleRelease --no-daemon -PversionCode=${{ github.run_number }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package the APK and its checksum
+        run: |
+          $version = (python3 tools/package_release.py version).Trim()
+          $apk = 'android/app/build/outputs/apk/release/app-release.apk'
+          unzip -l $apk | Select-String 'lib/arm64-v8a/libpace_forge.so|lib/x86_64/libpace_forge.so'
+          if (((unzip -l $apk | Select-String 'libpace_forge.so').Count) -ne 2) { throw 'APK is missing one ABI' }
+          $apksigner = (Get-ChildItem "$env:ANDROID_HOME/build-tools" -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName + '/apksigner'
+          & $apksigner verify --print-certs $apk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $name = "pace-forge-v$version-android.apk"
+          Copy-Item $apk "dist/$name"
+          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content "dist/$name.sha256" "$hash  $name" -Encoding utf8NoBOM
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pace-forge-apk-${{ github.sha }}
+          path: |
+            dist/*.apk
+            dist/*.apk.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: [build, android]
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 发货前停一下：在仓库 Settings → Environments 里给 `release` 配必需审批人，
+    # 资产上传与 attestation 要等人工点头。配之前这个 environment 不存在，
+    # GitHub 会直接放行，等于没有门——所以这条要跟仓库设置一起看。
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+    steps:
+      # 必须 checkout：手写发版说明在 `docs/release-notes/<tag>.md`。
+      # fetch-depth 0 是为了让 tools/release_notes.py 能用 `git describe`
+      # 找到上一个 release tag，拼出完整变更的 compare 链接。
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
           pattern: pace-forge-*-${{ github.sha }}
           merge-multiple: true
           path: dist
-      # 供应链出处证明：把「资产由本仓库本 workflow 本 sha 构建」签进 attestation，
-      # 用户可用 gh attestation verify 校验下载包未被中途替换。
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: dist/*
       - name: Verify all packages and publish release
         run: |
           $archives = @(Get-ChildItem dist -File | Where-Object { $_.Name -match '\.(zip|tar\.gz)$' } | Sort-Object Name)
+          $installers = @(Get-ChildItem dist -File -Filter '*setup.exe' | Sort-Object Name)
+          $apks = @(Get-ChildItem dist -File -Filter '*-android.apk' | Sort-Object Name)
           $checksums = @(Get-ChildItem dist -File -Filter '*.sha256' | Sort-Object Name)
-          if ($archives.Count -ne 2 -or $checksums.Count -ne 2) {
-            throw 'Expected both platform archives and their checksums'
+          if ($archives.Count -ne 2 -or $installers.Count -ne 1 -or $apks.Count -ne 1 -or $checksums.Count -ne 4) {
+            throw 'Expected both platform archives, the Windows installer, the Android APK and their checksums'
           }
-          foreach ($archive in $archives) {
-            $expected = (Get-Content ($archive.FullName + '.sha256') -Raw).Split(' ')[0]
-            $actual = (Get-FileHash $archive.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actual -ne $expected) { throw "Checksum mismatch: $($archive.Name)" }
+          foreach ($artifact in @($archives) + @($installers) + @($apks)) {
+            $expected = (Get-Content ($artifact.FullName + '.sha256') -Raw).Split(' ')[0]
+            $actual = (Get-FileHash $artifact.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "Checksum mismatch: $($artifact.Name)" }
           }
           Get-Content $checksums.FullName | Set-Content dist/SHA256SUMS -Encoding utf8NoBOM
-          $assets = @($archives.FullName) + @((Resolve-Path dist/SHA256SUMS).Path)
-          gh release view $env:RELEASE_TAG --json isDraft 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            # 优先用手写的说明：`--generate-notes` 只看得见 PR，而本仓绝大多数
+          $assets = @($archives.FullName) + @($installers.FullName) + @($apks.FullName) + @((Resolve-Path dist/SHA256SUMS).Path)
+          # release 是否已存在只能靠「拿到了 JSON」判断：`2>$null` 会吞掉
+          # 诊断信息，判错一次就会跳过 create 直接 upload。非零退出由步骤外层的
+          # 严格模式转成可 catch 的异常（见 workflow 顶部的 defaults.run.shell）。
+          $existing = $null
+          try { $existing = gh release view $env:RELEASE_TAG --json isDraft } catch { $existing = $null }
+          if (-not $existing) {
+            # 发版说明手写、必须存在：`--generate-notes` 只看得见 PR，而本仓绝大多数
             # 提交是直接 push 到 main，自动生成的说明基本只剩零星几个 PR，
             # 连仓库 owner 自己都不会出现在 Contributors 里。
-            # 约定路径：docs/release-notes/<tag>.md，存在就整份采用。
+            # 约定路径：docs/release-notes/<tag>.md，缺失时直接失败而不是静默降级。
             $notesFile = "docs/release-notes/$($env:RELEASE_TAG).md"
-            $releaseArgs = @('release', 'create', $env:RELEASE_TAG, '--verify-tag', '--title', $env:RELEASE_TAG, '--draft')
-            if (Test-Path $notesFile) {
-              $releaseArgs += @('--notes-file', $notesFile)
-            } else {
-              $releaseArgs += '--generate-notes'
+            if (-not (Test-Path $notesFile)) {
+              throw "Missing hand-written release notes: $notesFile"
             }
+            $finishedNotes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+            python3 tools/release_notes.py finish --tag $env:RELEASE_TAG --notes-file $notesFile --out $finishedNotes --repo $env:GH_REPO
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $releaseArgs = @('release', 'create', $env:RELEASE_TAG, '--verify-tag', '--title', $env:RELEASE_TAG, '--draft', '--notes-file', $finishedNotes)
             if ($env:RELEASE_TAG -match '^v\d+\.\d+\.\d+-') { $releaseArgs += '--prerelease' }
             gh @releaseArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

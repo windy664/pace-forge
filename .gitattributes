@@ -4,4 +4,13 @@ src/web/frontend/vendor/** -text
 src/web/frontend/js/*.js text eol=lf
 src/web/frontend/index.html text eol=lf
 src/web/frontend/console.css text eol=lf
-web/vite.config.js text eol=lf
+# Vue 单文件组件与 TS 源码；biome 按 LF 校验，Windows 检出不能转成 CRLF
+src/web/frontend/*.vue text eol=lf
+src/web/frontend/**/*.vue text eol=lf
+src/web/frontend/*.ts text eol=lf
+src/web/frontend/**/*.ts text eol=lf
+# 构建配置、测试与锁文件（vite.config.js 已随迁移改名为 .ts）
+web/*.ts text eol=lf
+web/**/*.ts text eol=lf
+web/*.json text eol=lf
+web/pnpm-lock.yaml text eol=lf

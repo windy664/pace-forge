@@ -11,6 +11,7 @@ pub mod device_table;
 pub mod egress;
 pub mod fence;
 pub mod flow;
+pub mod gates;
 pub mod gmttime;
 pub mod gt4;
 pub mod gt4image;

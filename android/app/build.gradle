@@ -1,0 +1,62 @@
+plugins {
+    id "com.android.application"
+}
+
+// 版本号直接读 Cargo.toml：gradle 命令行里的 -P 参数经过 pwsh 的原生参数
+// 传递后可能原样落进来（实测 versionName 变成字符串 "$version"），不如在
+// Gradle 里读文件，和发版链路本来就同一个来源。
+def cargoToml = new File(rootProject.projectDir.parentFile, "Cargo.toml")
+def versionNameValue = "0.1.17"
+if (cargoToml.isFile()) {
+    def matcher = cargoToml.text =~ /(?m)^version\s*=\s*"([^"]+)"/
+    if (matcher.find()) {
+        versionNameValue = matcher.group(1)
+    }
+}
+def versionCodeValue = (project.findProperty("versionCode") ?: "1") as int
+
+android {
+    namespace "dev.irmsk.paceforge"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "dev.irmsk.paceforge"
+        minSdk 26
+        targetSdk 33
+        versionCode versionCodeValue
+        versionName versionNameValue
+    }
+
+    signingConfigs {
+        // 仓库里放一把固定的测试签名：CI 每次换一把的话，装过旧包的手机
+        // 只能先卸载再装。它只用于自用测试，不是发布签名。
+        test {
+            storeFile rootProject.file("keystore/pace-forge-test.jks")
+            storePassword "paceforge"
+            keyAlias "paceforge"
+            keyPassword "paceforge"
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.test
+        }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.test
+        }
+    }
+
+    packagingOptions {
+        jniLibs {
+            // 必须解压到 nativeLibraryDir，二进制才有执行权限。
+            useLegacyPackaging = true
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

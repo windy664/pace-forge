@@ -19,6 +19,7 @@ mod console_auth;
 mod dto;
 mod http;
 mod routes;
+pub mod schedule;
 mod state;
 
 use std::sync::{Arc, Mutex};
@@ -28,7 +29,6 @@ use tiny_http::{Method, Response, Server};
 
 use crate::api::session;
 use crate::error::{Error, ErrorKind};
-use crate::web::assets::{INDEX_HTML, STATIC_ASSETS};
 use crate::web::console_auth::{auth_token, check_auth, origin_matches_host};
 use crate::web::http::{
     header, json_err, json_err_code, json_err_kind, json_ok, query_param, read_json, respond_json,
@@ -36,12 +36,17 @@ use crate::web::http::{
 };
 use crate::web::state::{AccountSessionAction, Shared, State, lock_state};
 use routes::{
-    handle_accounts, handle_add_account, handle_batch, handle_blockers_get, handle_blockers_put,
-    handle_cheat, handle_del_account, handle_device_get, handle_device_put, handle_egress_put,
-    handle_fences, handle_login, handle_login_all, handle_login_one, handle_logout_one,
-    handle_netcheck, handle_obs_fetch, handle_plan, handle_points, handle_raw,
-    handle_record_detail, handle_records, handle_run, handle_semester, handle_starttimes,
-    handle_switch, handle_toggle,
+    handle_account_summary, handle_accounts, handle_add_account, handle_ai_list, handle_ai_records,
+    handle_ai_submit, handle_audit, handle_backup_export, handle_backup_import, handle_batch,
+    handle_blockers_get, handle_blockers_put, handle_cheat, handle_del_account, handle_device_auto,
+    handle_device_get, handle_device_put, handle_egress_put, handle_fences, handle_gates_get,
+    handle_gates_put, handle_gmttime, handle_login, handle_login_all, handle_login_one,
+    handle_logout_one, handle_netcheck, handle_obs_fetch, handle_overview, handle_plan,
+    handle_points, handle_presets_delete, handle_presets_get, handle_presets_save, handle_raw,
+    handle_recommend, handle_record_detail, handle_records, handle_run, handle_schedule_run_now,
+    handle_schedule_skip, handle_schedules_get, handle_schedules_put, handle_schedules_resample,
+    handle_schedules_spread, handle_semester, handle_starttimes, handle_submissions, handle_switch,
+    handle_toggle,
 };
 
 /// 同时在处理的请求上限。
@@ -62,6 +67,14 @@ impl Drop for InflightGuard {
     }
 }
 
+/// 已绑定监听的地址文本，用于启动提示与桌面窗口的加载地址。
+fn server_addr_hint(server: &Server) -> String {
+    server
+        .server_addr()
+        .to_ip()
+        .map_or_else(|| "127.0.0.1".to_owned(), |addr| addr.to_string())
+}
+
 fn try_admit() -> Option<InflightGuard> {
     let prev = INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if prev >= MAX_INFLIGHT {
@@ -79,11 +92,31 @@ fn try_admit() -> Option<InflightGuard> {
 /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
 /// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn serve(addr: &str) -> Result<(), Error> {
-    let server =
-        Server::http(addr).map_err(|e| ErrorKind::client(format!("监听 {addr} 失败: {e}")))?;
-    let state: Shared = Arc::new(Mutex::new(State::restore()));
+    serve_on(&bind(addr)?)
+}
 
-    println!("Web 控制台已启动: http://{addr}");
+/// 在 `addr` 上绑定控制台监听，但不开始服务。
+///
+/// 桌面窗口模式先用 `127.0.0.1:0` 拿一个空闲端口，把实际端口交给窗口加载，
+/// 再把监听交回 [`serve_on`]，避免端口写死或先探测后占用的竞态。
+///
+/// # Errors
+///
+/// 端口被占用或无权限监听时返回 [`Error`]（`ErrorKind::Client`）。
+pub fn bind(addr: &str) -> Result<Server, Error> {
+    Server::http(addr).map_err(|e| ErrorKind::client(format!("监听 {addr} 失败: {e}")))
+}
+
+/// 在已绑定的监听上开始服务，直到监听关闭。
+///
+/// # Errors
+///
+/// 监听本身异常时返回 [`Error`]。
+pub fn serve_on(server: &Server) -> Result<(), Error> {
+    let state: Shared = Arc::new(Mutex::new(State::restore()));
+    schedule::start(Arc::clone(&state));
+
+    println!("Web 控制台已启动: http://{}", server_addr_hint(server));
     match auth_token() {
         Some(_) => println!("已启用口令（PACE_FORGE_TOKEN），远程访问需在请求头带 X-Pace-Token"),
         None => println!(
@@ -162,14 +195,15 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
     // 本地静态资源（css/js）与首页同级公开：不进 /api 的口令链，浏览器
     // 加载页面时就要拉它们。只拦 GET，写方法一律落到下面的 404/路由表。
     if let Method::Get = method
-        && let Some((_, body, ctype)) = STATIC_ASSETS.iter().find(|(p, ..)| *p == path.as_str())
+        && let Some((body, ctype)) = crate::web::assets::get(path.trim_start_matches('/'))
     {
-        return respond_static(request, body, ctype);
+        return respond_static(request, body.as_ref(), ctype);
     }
 
     match (method.clone(), path.as_str()) {
         (Method::Get, "/") => {
-            respond_static(request, INDEX_HTML.as_bytes(), "text/html; charset=utf-8")
+            let html = crate::web::assets::index_html();
+            respond_static(request, html.as_ref(), "text/html; charset=utf-8")
         }
         (Method::Post, "/api/login") => {
             // body 坏掉是客户端问题，必须回 400 + 具体原因；早先经 `?` 上抛
@@ -180,6 +214,18 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
                 Err(e) => return json_err_code(request, 400, &e.to_string()),
             };
             handle_login(request, state, &body)
+        }
+        // 工作台状态：没有当前账号也返回 200，只有控制台口令会拦。
+        // 前端用它决定「进工作台 / 解锁控制台」，不再拿 /api/me 当入口闸门。
+        (Method::Get, "/api/console") => {
+            let st = lock_state(&state);
+            json_ok(
+                request,
+                json!({
+                    "consoleAuth": auth_token().is_some(),
+                    "current": st.current.clone(),
+                }),
+            )
         }
         (Method::Get, "/api/me") => {
             let st = lock_state(&state);
@@ -249,6 +295,28 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
             handle_batch(request, state, &body)
         }
         (Method::Get, "/api/semester") => handle_semester(request, state),
+        (Method::Get, "/api/schedules") => handle_schedules_get(request, state),
+        (Method::Post, "/api/schedules") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_schedules_put(request, state, &body)
+        }
+        (Method::Post, "/api/schedules/spread") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_schedules_spread(request, state, &body)
+        }
+        (Method::Post, "/api/schedules/resample") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_schedules_resample(request, state, &body)
+        }
         (Method::Post, "/api/run") => {
             // body 坏掉是客户端问题，必须回 400 + 具体原因；早先经 `?` 上抛
             // 到 serve 只写 stderr，tiny_http 兜底回空体 500，调用方无法区分
@@ -269,6 +337,36 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
             };
             handle_egress_put(request, state, &body)
         }
+        (Method::Get, "/api/presets") => handle_presets_get(request),
+        (Method::Post, "/api/presets") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_presets_save(request, &body)
+        }
+        (Method::Post, "/api/backup/export") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_backup_export(request, &body)
+        }
+        (Method::Post, "/api/backup/import") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_backup_import(request, &body)
+        }
+        (Method::Get, "/api/gates") => handle_gates_get(request),
+        (Method::Post, "/api/gates") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_gates_put(request, &body)
+        }
         (Method::Get, "/api/device") => handle_device_get(request, state, &query),
         (Method::Post, "/api/device") => {
             let body = match read_json(&mut request) {
@@ -276,6 +374,33 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
                 Err(e) => return json_err_code(request, 400, &e.to_string()),
             };
             handle_device_put(request, state, &body)
+        }
+        (Method::Post, "/api/device/auto") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_device_auto(request, state, &body)
+        }
+        (Method::Get, "/api/overview") => handle_overview(request, state),
+        (Method::Get, "/api/recommend") => handle_recommend(request, state, &query),
+        (Method::Get, "/api/gmttime") => handle_gmttime(request, state),
+        (Method::Get, "/api/submissions") => handle_submissions(request, state),
+        (Method::Post, "/api/audit") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_audit(request, state, &body)
+        }
+        (Method::Get, "/api/ai/list") => handle_ai_list(request, state),
+        (Method::Get, "/api/ai/records") => handle_ai_records(request, state, &query),
+        (Method::Post, "/api/ai/submit") => {
+            let body = match read_json(&mut request) {
+                Ok(v) => v,
+                Err(e) => return json_err_code(request, 400, &e.to_string()),
+            };
+            handle_ai_submit(request, state, &body)
         }
         (Method::Get, "/api/cheat") => handle_cheat(request, state, &query),
         (Method::Get, "/api/blockers") => handle_blockers_get(request),
@@ -318,6 +443,23 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
         // 网络自检：生成卡住时用来回答「哪条链路不通」，只探连通性。
         (Method::Get, "/api/netcheck") => handle_netcheck(request),
         _ => {
+            if let Some(rest) = path.strip_prefix("/api/schedules/") {
+                // /api/schedules/{uid}/run-now  |  /api/schedules/{uid}/skip
+                let mut it = rest.splitn(2, '/');
+                let id = it.next().unwrap_or("").to_string();
+                let action = it.next().unwrap_or("");
+                return match (method, action) {
+                    (Method::Post, "run-now") => handle_schedule_run_now(request, state, &id),
+                    (Method::Post, "skip") => handle_schedule_skip(request, state, &id),
+                    _ => json_err_code(request, 404, "unknown schedule action"),
+                };
+            }
+            if let Some(rest) = path.strip_prefix("/api/presets/") {
+                if method == Method::Delete && !rest.is_empty() && !rest.contains('/') {
+                    return handle_presets_delete(request, rest);
+                }
+                return json_err_code(request, 404, "unknown preset action");
+            }
             if let Some(rest) = path.strip_prefix("/api/accounts/") {
                 // /api/accounts/{id}/switch  |  /api/accounts/{id}  (DELETE)
                 let mut it = rest.splitn(2, '/');
@@ -325,6 +467,7 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
                 let action = it.next().unwrap_or("");
                 let force = query_param(&query, "force").is_some_and(|v| v == "1" || v == "true");
                 return match (method, action) {
+                    (Method::Get, "summary") => handle_account_summary(request, state, &id),
                     (Method::Delete, "") => handle_del_account(request, state, &id, force),
                     (Method::Post, "switch") => handle_switch(request, state, &id),
                     (Method::Post, "logout") => handle_logout_one(request, state, &id),
@@ -340,6 +483,12 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
                 };
                 return handle_record_detail(request, state, rrid);
             }
+            // 前端是单页应用（React Router）：/run、/accounts、/audit、/settings
+            // 这些路径没有对应文件，刷新时回落首页骨架，由前端接管路由。
+            if method == Method::Get && !path.starts_with("/api/") && !path.contains('.') {
+                let html = crate::web::assets::index_html();
+                return respond_static(request, html.as_ref(), "text/html; charset=utf-8");
+            }
             json_err_code(request, 404, "not found")
         }
     }
@@ -347,8 +496,19 @@ fn handle(mut request: tiny_http::Request, state: Shared) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{INFLIGHT, MAX_INFLIGHT, try_admit};
+    use super::{INFLIGHT, MAX_INFLIGHT, bind, server_addr_hint, try_admit};
     use std::sync::atomic::Ordering;
+
+    /// 桌面窗口靠 `127.0.0.1:0` 拿空闲端口：绑完之后必须能读出真实端口，
+    /// 否则窗口会加载一个 `:0` 的地址。
+    #[test]
+    fn bind_zero_reports_a_real_port() {
+        let server = bind("127.0.0.1:0").unwrap();
+        let addr = server_addr_hint(&server);
+        assert!(addr.starts_with("127.0.0.1:"), "地址应为回环: {addr}");
+        let port: u16 = addr.rsplit(':').next().unwrap().parse().unwrap();
+        assert_ne!(port, 0, "系统分配的端口不能是 0: {addr}");
+    }
 
     /// 名额发满后新请求立刻被拒；处理完归还后名额恢复。
     #[test]

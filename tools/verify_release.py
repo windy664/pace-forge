@@ -8,14 +8,51 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import tarfile
 import tempfile
 import time
 from urllib.error import URLError
+from urllib.parse import unquote
 from urllib.request import ProxyHandler, build_opener
 import zipfile
+
+
+LINK_PATTERN = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+
+# 只校验面向使用者的文档。docs/fix、docs/notes 是取证记录，里面大量
+# `[build](api/submit.rs:1267)` 这种「代码坐标」写法本来就不是可点链接。
+CHECKED_DOCS = (
+    "README.md",
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "THIRD-PARTY.md",
+    "docs/README.md",
+    "docs/STATUS.md",
+    "docs/使用说明.md",
+    "docs/技术原理与协议说明.md",
+)
+
+
+def check_doc_links(package: Path) -> None:
+    """Packaged docs must not contain links that only resolve inside the repository."""
+    dead: list[str] = []
+    for page in (package / name for name in CHECKED_DOCS):
+        if not page.is_file():
+            raise ValueError(f"Package is missing {page.relative_to(package).as_posix()}")
+        text = page.read_text(encoding="utf-8")
+        for raw in LINK_PATTERN.findall(text):
+            target = unquote(raw.split("#", 1)[0].strip())
+            if not target or target.startswith(("http://", "https://", "mailto:")):
+                continue
+            resolved = (page.parent / target.lstrip("/")).resolve()
+            if not resolved.exists():
+                dead.append(f"{page.relative_to(package).as_posix()} -> {raw}")
+    if dead:
+        raise ValueError("Packaged docs contain dead links: " + "; ".join(dead[:5]))
 
 
 def verify(archive: Path) -> None:
@@ -47,14 +84,35 @@ def verify(archive: Path) -> None:
             launcher_name = "start-web.sh"
         else:
             raise ValueError("Expected a .zip or .tar.gz release archive")
+        desktop_name = "pace-forge-desktop.exe" if archive.name.endswith(".zip") else None
 
         directories = list(extracted.iterdir())
         if len(directories) != 1 or not directories[0].is_dir():
             raise ValueError("Expected one top-level package directory")
         package = directories[0]
-        expected = {executable_name, launcher_name, "README.md", "LICENSE", "build-info.json"}
-        if {path.name for path in package.iterdir()} != expected:
-            raise ValueError("Package file list does not match the release manifest")
+        required = {
+            executable_name,
+            launcher_name,
+            "README.md",
+            "LICENSE",
+            "build-info.json",
+            "AGENTS.md",
+            "CHANGELOG.md",
+            "CONTRIBUTING.md",
+            "THIRD-PARTY.md",
+            "config.example.toml",
+            "docs",
+            "evidence",
+            "THIRD-PARTY-LICENSES",
+        }
+        if desktop_name is not None:
+            required.add(desktop_name)
+        actual = {path.name for path in package.iterdir()}
+        if missing := required - actual:
+            raise ValueError(f"Package is missing {sorted(missing)}")
+        if extra := actual - required:
+            raise ValueError(f"Package contains unexpected entries {sorted(extra)}")
+        check_doc_links(package)
         executable = package / executable_name
         if os.name != "nt" and not os.access(executable, os.X_OK):
             raise ValueError("Packaged binary lost its executable permission")

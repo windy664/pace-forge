@@ -54,6 +54,22 @@ pub enum Event {
     },
 }
 
+/// 台账单条提交记录的只读摘要，供控制台审计页展示。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AttemptSummary {
+    /// 本次提交的本地唯一标识。
+    pub uuid: String,
+    /// 跑步起点（毫秒）。
+    pub start_ms: i64,
+    /// 跑步终点（毫秒）。
+    pub stop_ms: i64,
+    /// 状态：`pending` / `accepted` / `rejected`。
+    pub state: &'static str,
+    /// 服务端返回的记录 ID（仅 `accepted` 时有值）。
+    pub rrid: Option<i64>,
+}
+
 /// 一次提交尝试（由事件流回放出来）。
 #[derive(Debug, Clone)]
 struct Attempt {
@@ -187,6 +203,31 @@ impl Guard {
         f.sync_all().ok();
         Self::apply(&mut self.attempts, ev);
         Ok(())
+    }
+
+    /// 全部提交尝试的只读摘要，按起跑时间倒序（最新在前）。
+    #[must_use]
+    pub fn summaries(&self) -> Vec<AttemptSummary> {
+        let mut out: Vec<AttemptSummary> = self
+            .attempts
+            .iter()
+            .map(|a| {
+                let (state, rrid) = match a.outcome {
+                    None => ("pending", None),
+                    Some(Some(id)) => ("accepted", Some(id)),
+                    Some(None) => ("rejected", None),
+                };
+                AttemptSummary {
+                    uuid: a.uuid.clone(),
+                    start_ms: a.start_ms,
+                    stop_ms: a.stop_ms,
+                    state,
+                    rrid,
+                }
+            })
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.start_ms));
+        out
     }
 
     /// 是否还有结果未知的提交。

@@ -28,15 +28,17 @@ use crate::error::{Error, ErrorKind};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub(super) type Shared = Arc<Mutex<State>>;
+pub(crate) type Shared = Arc<Mutex<State>>;
 
-pub(super) struct State {
+pub(crate) struct State {
     /// 账号库（落盘）。
     pub(super) book: crate::api::accounts::Book,
     /// 每个账号一个独立 Client，token 互不干扰。
     pub(super) clients: std::collections::HashMap<String, Client>,
     /// 当前选中的账号 id。
     pub(super) current: Option<String>,
+    /// 定时计划、当日执行记录与窗口缓存。
+    pub(super) schedule: super::schedule::Runtime,
 }
 
 pub(super) enum AccountSessionAction {
@@ -70,6 +72,7 @@ impl State {
             book,
             clients,
             current,
+            schedule: super::schedule::Runtime::restore(),
         }
     }
 
@@ -125,8 +128,9 @@ impl State {
         self.clients.get(id)
     }
 
-    /// 用新登录结果更新一个账号。
-    pub(super) fn apply_login(&mut self, id: &str, p: &UserProfile) {
+    /// 应用一次登录结果。`make_current` 决定是否把数据范围切到这个账号：
+    /// 主动登录/添加时切换；重登、批量登录只更新会话，不挪用户正在看的范围。
+    pub(super) fn apply_login(&mut self, id: &str, p: &UserProfile, make_current: bool) {
         if let Some(a) = self.book.get_mut(id) {
             a.uid = p.uid.clone();
             a.token = p.token.clone();
@@ -137,10 +141,15 @@ impl State {
             // 能登录成功就说明凭据有效，标记启用；否则 login-all 会一直跳过它
             a.enabled = true;
         }
+        // 落盘放在建会话之前：device_scope 从磁盘读账号库解析 username，
+        // 未落盘时退回 uid，同一账号会多出一套 device_id。
+        let _ = crate::api::accounts::save(&self.book);
         self.clients
             .insert(id.to_string(), make_client(&p.uid, &p.token, &p.unid));
-        self.current = Some(id.to_string());
-        let _ = crate::api::accounts::save(&self.book);
+        // 原来没有范围时，登录成功就是自然的默认范围，界面不用再要求选一次。
+        if make_current || self.current.is_none() {
+            self.current = Some(id.to_string());
+        }
         // 同步写一份 session.json，让 CLI 也能直接用（原来只有 Web 有登录态，
         // CLI 永远报「未登录」）。
         let sess = crate::api::session::Session {
@@ -296,7 +305,15 @@ pub(super) fn make_client(uid: &str, token: &str, unid: &str) -> Client {
 /// 账号库里 id 是 uid、username 是手机号。登录前后拿到的标识不同，但必须
 /// 映射到同一个作用域，否则就是「换手机登录」。
 pub(super) fn device_scope(id_or_username: &str) -> String {
-    let book = crate::api::accounts::load();
+    device_scope_in(&session::data_dir(), id_or_username)
+}
+
+/// [`device_scope`] 的注入目录版本，供测试用。
+///
+/// 账号库从磁盘读，目标账号落盘后 `uid` 解析为手机号。
+/// [`State::apply_login`] 因此把 `accounts::save` 放在建设备会话之前。
+pub(super) fn device_scope_in(dir: &Path, id_or_username: &str) -> String {
+    let book = accounts::load_in_dir(dir);
     // id 命中就直接用 username，保证和登录时一致
     if let Some(a) = book.accounts.iter().find(|a| a.id == id_or_username)
         && !a.username.is_empty()
@@ -332,6 +349,7 @@ mod tests {
                 book: crate::api::accounts::Book::default(),
                 clients: std::collections::HashMap::new(),
                 current: None,
+                schedule: super::super::schedule::Runtime::empty(),
             }
         }
     }
@@ -497,5 +515,31 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(device_scope("13900000000"), device_scope("13900000000"));
         }
+    }
+
+    /// 账号落盘后，`uid` 解析为手机号；未落盘时原样返回 `uid`。
+    ///
+    /// 后一条是 [`device_scope`] 的回退分支。`apply_login` 若在 `accounts::save`
+    /// 之前建设备会话就会命中它，同一账号按 `uid` 另生一套 `device_id`，
+    /// 服务端视为换手机，触发 10121 锁号。
+    #[test]
+    fn device_scope_maps_uid_to_phone_only_after_save() {
+        let temp = TestDir::new("web-device-scope-map");
+        let dir = temp.data();
+        assert_isolated(&dir, "Web 设备作用域");
+
+        let mut book = accounts::Book::default();
+        book.upsert(saved_account("uid-a", "uid-a", "user-a"));
+
+        // 未落盘：查不到这个 uid，原样返回
+        assert_eq!(device_scope_in(&dir, "uid-a"), "uid-a");
+
+        accounts::save_in_dir(&dir, &book).unwrap();
+
+        // 落盘之后：uid 与手机号收敛到同一个作用域
+        assert_eq!(device_scope_in(&dir, "uid-a"), "user-a");
+        assert_eq!(device_scope_in(&dir, "user-a"), "user-a");
+        // 未知标识原样返回
+        assert_eq!(device_scope_in(&dir, "uid-missing"), "uid-missing");
     }
 }

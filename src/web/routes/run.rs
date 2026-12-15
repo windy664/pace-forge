@@ -400,11 +400,17 @@ fn respond_local(
     // 所以没有点位可对齐（带点位的支路在 `flow::dry_run`）。
     let cp_pairs: Vec<(f64, f64)> = Vec::new();
     let times = crate::track::sample_times(total_sec, start_ms, crate::track::SAMPLE_INTERVAL_SEC);
+    // 步行深谷全模式启用（计分跑与户外行为一致）：与 `simulate` 同一份 kin，
+    // 两侧深谷/停顿位置由同一种子决定，逐点一致。
+    let walk_kin = crate::track::KinParams {
+        walk_gain: 1.0,
+        ..crate::track::KinParams::default()
+    };
     let track_points: Vec<crate::track::TrackPoint> = crate::track::sample_by_time(
         &xy,
         &times,
         crate::number::i64_to_u64(start_ms).unwrap_or(0),
-        &crate::track::KinParams::default(),
+        &walk_kin,
         1.0,
         8.0,
         &[],
@@ -432,6 +438,7 @@ fn respond_local(
         start_ms,
         target_steps: steps,
         seed: crate::number::i64_to_u64(start_ms).unwrap_or(0),
+        kin: walk_kin,
         ..Default::default()
     };
     let sim = match crate::track::simulate(&pts3, &sim_params) {
@@ -464,7 +471,7 @@ fn respond_local(
     // 相同，步数退化成常数序列（一阶自相关 ≈ 0），正是 README 说「一眼假」
     // 的那种机器指纹。现在 build 直接取 sim 的桶，不再吃 jitter。
     let params = crate::api::submit::SubmitParams {
-        uid: "preview".into(),
+        uid: "10000000".into(),
         unid: "0".into(),
         uuid: "00000000-0000-4000-8000-000000000000".into(),
         sport_type,
@@ -475,7 +482,7 @@ fn respond_local(
         stop_time_ms: start_ms + total_sec * 1000,
         sel_distance_m: crate::number::f64_to_i64(real_len as f64 * 0.9).unwrap_or(0),
         sel_run_time_sec: crate::number::f64_to_i64(total_sec as f64 * 0.9).unwrap_or(0),
-        policy: "preview".into(),
+        policy: "0".into(),
         run_area_id: 0,
         alt_range: None,
         geo_fences_json: "[]".into(),
@@ -571,12 +578,48 @@ pub(crate) fn custom_path_bd09(f: &PlanForm) -> Option<Vec<(f64, f64)>> {
     })
 }
 
-pub(crate) fn handle_run(
-    request: tiny_http::Request,
-    state: Shared,
-    body: &Value,
-) -> Result<(), Error> {
-    let f = PlanForm::parse(body);
+/// 一次运行失败的原因。
+///
+/// 每个变体对应 `handle_run` 原来的一个出口，携带的文本逐字不变——
+/// 这是重构的硬约束：同样的输入必须回同样的响应（见 `into_response`）。
+pub(crate) enum RunFailure {
+    /// 参数或前置条件不合法：`json_err`（HTTP 200 + `ok:false`）
+    BadRequest(String),
+    /// 类型化错误：状态码与 `kind` 由 `ErrorKind` 决定（`json_err_kind`）
+    Typed(Error),
+    /// 提交失败：消息后附流程日志，走 `json_err`
+    Submit { error: Error, logs: Vec<String> },
+}
+
+impl RunFailure {
+    /// 还原成原来的 HTTP 行为。三个分支各自对应的辅助函数与改动前一致。
+    fn into_response(self, request: tiny_http::Request) -> Result<(), Error> {
+        match self {
+            RunFailure::BadRequest(msg) => json_err(request, &msg),
+            RunFailure::Typed(e) => json_err_kind(request, &e),
+            RunFailure::Submit { error, logs } => {
+                json_err(request, &format!("{error}\n---\n{}", logs.join("\n")))
+            }
+        }
+    }
+}
+
+/// 跑一次（生成轨迹 + 自检 + 提交），不接触 HTTP。
+///
+/// 返回的 `Value` 就是原来 `json_ok` 的 `data` 部分，字段与顺序不变。
+/// 抽出来的目的：调度器可以不经网络直接调用，无需伪造一个 `tiny_http::Request`
+/// （设计见 docs/24、docs/25）。
+pub(crate) fn run_once(state: &Shared, f: &PlanForm) -> Result<Value, RunFailure> {
+    let id = lock_state(state).current.clone().unwrap_or_default();
+    run_once_for(state, &id, f)
+}
+
+/// 按显式账号跑一次，不读也不写 `state.current`。
+///
+/// 调度器用它按计划里的账号提交，网页上的手动提交仍走 [`run_once`]。
+/// 错误顺序与拆分前逐字一致：`expectUid` 校验 → 距离/时长范围 →
+/// 未登录 → 无可用会话。空 `id` 传进来会落到「请先登录」，外层不能先判空。
+pub(crate) fn run_once_for(state: &Shared, id: &str, f: &PlanForm) -> Result<Value, RunFailure> {
     let distance_km = f.distance_km();
     let duration_min = f.duration_min();
     let center_in = f.center();
@@ -584,39 +627,49 @@ pub(crate) fn handle_run(
     let start_at_ms = f.start_at_ms();
     let sport_type = f.sport_type();
 
-    // 提交前核对当前会话账号。
+    // 提交前核对账号。
     //
     // 出过两次事：为了对比登录过另一个号，回来忘了切，记录落到别人账号下，
     // 本地没有删除接口，只能去 App 里手动删。调用方给了 `expectUid` 就核对，
-    // 对不上直接拒。**注意这个校验必须落在 `handle_run` 里**——上一版误加到了
-    // `handle_batch`，那条入口根本没人走，等于没加。
+    // 对不上直接拒。**注意这个校验必须落在 `run_once` 里**——所有提交入口
+    // （HTTP 与调度器）都经过它。
     if let Some(want) = f.expect_uid() {
-        let now = { lock_state(&state).current.clone() };
-        let now_str = now.clone().unwrap_or_else(|| "（未登录）".into());
-        if now.as_deref() != Some(want) {
-            return json_err(
-                request,
-                &format!("当前登录的是 {now_str}，不是 expectUid 指定的 {want}，已拒绝提交"),
-            );
+        let now_str = if id.is_empty() {
+            "（未登录）".to_string()
+        } else {
+            id.to_string()
+        };
+        if id != want {
+            return Err(RunFailure::BadRequest(format!(
+                "当前登录的是 {now_str}，不是 expectUid 指定的 {want}，已拒绝提交"
+            )));
         }
     }
 
     if distance_km <= 0.0 || distance_km > 42.0 {
-        return json_err(request, "距离需在 0~42 公里之间");
+        return Err(RunFailure::BadRequest("距离需在 0~42 公里之间".into()));
     }
     if duration_min <= 0.0 || duration_min > 120.0 {
-        return json_err(request, "时长需在 0~120 分钟之间（超过服务端必然驳回）");
+        return Err(RunFailure::BadRequest(
+            "时长需在 0~120 分钟之间（超过服务端必然驳回）".into(),
+        ));
     }
 
     // 先克隆 client 再放锁——后面 fetch_fences 是网络请求，持着 Mutex
     // 做 IO 会让 /api/accounts 之类的请求全部排队，页面看起来像服务死了。
     let client = {
-        let st = lock_state(&state);
-        if !st.logged_in() {
-            return json_err(request, "请先登录");
+        let st = lock_state(state);
+        let logged_in = st
+            .book
+            .get(id)
+            .is_some_and(crate::api::accounts::Account::logged_in);
+        if !logged_in {
+            return Err(RunFailure::BadRequest("请先登录".into()));
         }
-        let Some(c) = st.client() else {
-            return json_err(request, "当前账号没有可用会话，请重新登录");
+        let Some(c) = st.client_of(id) else {
+            return Err(RunFailure::BadRequest(
+                "当前账号没有可用会话，请重新登录".into(),
+            ));
         };
         c.clone()
     };
@@ -632,7 +685,7 @@ pub(crate) fn handle_run(
     let (clat, clng) = match center_source(center_in, crate::api::fence::env_anchor()) {
         CenterSource::Input((a, b)) => match input_to_bd09(a, b, f.coord_sys()) {
             Ok(c) => c,
-            Err(e) => return json_err_kind(request, &e),
+            Err(e) => return Err(RunFailure::Typed(e)),
         },
         CenterSource::Anchor(c) => c,
         CenterSource::Fences => {
@@ -645,13 +698,13 @@ pub(crate) fn handle_run(
                 // 错误信息自带诊断（geoFences 个数、各围栏点数、字段名），
                 // 用户直接贴过来就能判断是「服务端没数据」还是「字段改名了」。
                 Err(e) => {
-                    return json_err_kind(request, &e);
+                    return Err(RunFailure::Typed(e));
                 }
             }
         }
     };
 
-    let custom_path = custom_path_bd09(&f);
+    let custom_path = custom_path_bd09(f);
 
     let p = crate::api::flow::RunParams {
         center_lat: clat,
@@ -694,31 +747,41 @@ pub(crate) fn handle_run(
             // 每次都要等它回 10603 才知道太频繁。
             if o.submitted {
                 {
-                    let mut st = lock_state(&state);
-                    if let Some(id) = st.current.clone() {
-                        let now = crate::crypto::envelope::now_ms();
-                        if let Some(a) = st.book.get_mut(&id) {
-                            a.last_submit_ms = now;
-                        }
-                        st.persist();
+                    let mut st = lock_state(state);
+                    let now = crate::crypto::envelope::now_ms();
+                    if let Some(a) = st.book.get_mut(id) {
+                        a.last_submit_ms = now;
                     }
+                    st.persist();
                 }
             }
-            json_ok(
-                request,
-                json!({
-                "submitted": o.submitted,
-                "recordId": o.record_id,
-                "distance": o.real_length_m,
-                "steps": o.total_steps,
-                "cadence": o.avg_cadence,
-                "points": o.track_points,
-                "obsKeys": o.obs_keys.len(),
-                "logs": logs.borrow().clone(),
-                }),
-            )
+            Ok(json!({
+            "submitted": o.submitted,
+            "recordId": o.record_id,
+            "distance": o.real_length_m,
+            "steps": o.total_steps,
+            "cadence": o.avg_cadence,
+            "points": o.track_points,
+            "obsKeys": o.obs_keys.len(),
+            "logs": logs.borrow().clone(),
+            }))
         }
-        Err(e) => json_err(request, &format!("{e}\n---\n{}", logs.borrow().join("\n"))),
+        Err(e) => Err(RunFailure::Submit {
+            error: e,
+            logs: logs.borrow().clone(),
+        }),
+    }
+}
+
+pub(crate) fn handle_run(
+    request: tiny_http::Request,
+    state: Shared,
+    body: &Value,
+) -> Result<(), Error> {
+    let f = PlanForm::parse(body);
+    match run_once(&state, &f) {
+        Ok(data) => json_ok(request, data),
+        Err(e) => e.into_response(request),
     }
 }
 

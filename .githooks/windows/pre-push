@@ -1,0 +1,34 @@
+#!/usr/bin/python
+"""Intercept v* tag pushes with the release preflight (Git for Windows hooks)."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def main() -> int:
+    if sys.version_info < (3, 11):
+        sys.exit("The pre-push check requires Python 3.11 or later.")
+    preflight = str(Path("tools/release_preflight.py").resolve())
+    for line in sys.stdin:
+        parts = line.split()
+        if len(parts) != 4:
+            continue
+        _local_ref, local_sha, remote_ref, _remote_sha = parts
+        if local_sha.strip("0") == "":
+            continue  # 删除远端引用，不是发版
+        if not remote_ref.startswith("refs/tags/v"):
+            continue
+        tag = remote_ref[len("refs/tags/") :]
+        if os.environ.get("PACE_FORGE_ALLOW_HISTORY_TAGS") == "1":
+            print(f"pre-push: skipping history tag {tag}", file=sys.stderr)
+            continue
+        result = subprocess.run([sys.executable, preflight, "--tag", tag, "--pushing"])
+        if result.returncode != 0:
+            return result.returncode
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

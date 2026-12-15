@@ -22,8 +22,14 @@
 //! - `cli`       命令行入口（`pace-forge help`，见 `main.rs`）
 
 pub mod api;
+pub mod backup;
+pub mod presets;
 pub mod track;
 pub mod web;
+
+/// 桌面窗口模式：Windows 上把控制台装进 WebView2 窗口（`feature = "desktop"`）。
+#[cfg(all(windows, feature = "desktop"))]
+pub mod desktop;
 
 /// 协议基础层（`crates/pace-forge-protocol`）：类型化错误、数字转换约定与
 /// `NetSecKit` 加密。单独成 crate，改它们不必重编 api / web / track。

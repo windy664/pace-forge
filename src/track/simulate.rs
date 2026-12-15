@@ -127,55 +127,71 @@ pub fn simulate(points: &[(f64, f64, i64)], p: &SimParams) -> Result<SimResult, 
         return Err(ErrorKind::fence("轨迹长度为 0".into()));
     }
 
-    // ① 速度剖面：OU + 弯道预判 + 精确命中里程
-    // 以**轨迹实际长度**为准。用目标里程去凑会得到「速度×时间 = 2000m，
-    // 但折线只有 888m」这种自相矛盾的结果，服务端一算就发现走的路和报的里程不符。
+    // ① 速度剖面：真机模板回放（第五代）+ 精确命中里程
+    //
+    // 回放是纯函数：同一 `(seed, t)` 恒同一值，与采样侧（`sample_by_time`
+    // 用同一 seed 构造上下文）取到同一条曲线——几何、时间戳与逐点速度
+    // 三者天然同源。`v0` 用**轨迹实际长度**（见第四代注释：报的里程必须
+    // 和走的路一致）。`PACE_NO_REPLAY=1` 回退第四代 OU 合成。
     let target_len = total_len;
     let v0 = target_len / p.total_sec as f64;
-    let speeds = pace_profile(
-        &xy, v0, &dts, target_len, p.seed, &p.kin, p.v_floor, p.v_ceil, 1.0,
-    );
+    let replay_ctx = super::replay::ReplayCtx {
+        total_sec: p.total_sec as f64,
+        v0,
+        seed: p.seed,
+    };
+    let speeds = if super::replay::replay_enabled() {
+        dts.iter()
+            .scan(0.0f64, |t, &dt| {
+                let mid = *t + dt * 0.5;
+                *t += dt;
+                Some(super::replay::speed_at(&replay_ctx, mid))
+            })
+            .collect()
+    } else {
+        pace_profile(
+            &xy, v0, &dts, target_len, p.seed, &p.kin, p.v_floor, p.v_ceil, 1.0,
+        )
+    };
 
-    // ② 步频：由 OU 回归到「该速度的目标步频」
+    // ② 步频：回归标定（`biomech::gait`）+ OU 抖动。
     //
-    // 这里用两段 OU：外层的速度已经有了惯性，内层的步频再对速度做一次
-    // 回归。真实跑者的步频不会严格等于公式值，会滞后于速度变化。
-    let v_cruise = target_len / p.total_sec as f64;
-    let mut cad_targets = Vec::with_capacity(speeds.len());
-    let mut elapsed_km = 0.0f64;
-    for (i, &v) in speeds.iter().enumerate() {
-        if i > 0 {
-            elapsed_km += v * dts[i - 1] / 1000.0;
+    // 回放模板只负责**速度剖面**（几何、时间戳、逐点 speed 三者同源）。
+    // 步频不走模板：模板来自一台设备的慢走记录（均值 ~1.65 m/s），而步频
+    // 与速度不是线性关系（步幅随速度一起长），按速度比缩放会把 6'00" 的
+    // 步频推到 210+ 步/分、步幅掉到 0.36m——真人没这个形态。步频仍按
+    // 回归系数给量级，OU 抖动负责逐桶起伏；真机计步器停步时不停表
+    // （最低 102.7 步/分）由 `gait` 的下限与 OU 的下限 95 一起兜住。
+    let mut cadences = {
+        let mut cad_targets = Vec::with_capacity(speeds.len());
+        let mut elapsed_km = 0.0f64;
+        for (i, &v) in speeds.iter().enumerate() {
+            if i > 0 {
+                elapsed_km += v * dts[i - 1] / 1000.0;
+            }
+            let fat = fatigue_from_km(elapsed_km);
+            let mut cad_target = super::biomech::gait(v, fat).cadence;
+            if v < 0.2 {
+                cad_target *= (v / 0.2).max(0.0);
+            }
+            cad_targets.push(cad_target);
         }
-        let fat = fatigue_from_km(elapsed_km);
-        // 目标步频走 biomech::gait：标定区间（≥2.0 m/s）是同一条回归
-        // `34.4 + 44.5v` 带疲劳衰减，行为不变。慢速跑（巡航 <2.0 m/s）
-        // 有两个差异：一是回归不许外推（12:00/km 外推出 96 步/分、被下限
-        // 夹平，实测真机 179，issue #7）；二是步频不跟着**瞬时**速度扫——
-        // 真机慢跑的步频顶在一个稳值上，速度的起伏全由步幅吸收（#7 真机
-        // 步频曲线近似水平线）。所以慢速跑的目标步频按巡航速度取一次，
-        // 之后只随疲劳度缓降；瞬时速度仍走 `speeds`，步幅在下面第 ③ 步
-        // 由等式反解，自动吸收全部起伏。
-        let target_v = if v_cruise >= super::biomech::GAIT_REGRESSION_FLOOR_MPS {
-            v
-        } else {
-            v_cruise
-        };
-        cad_targets.push(super::biomech::gait(target_v, fat).cadence);
-    }
-    let mut cadences = ou_cadence_series(
-        &cad_targets,
-        &dts,
-        p.seed.wrapping_add(1),
-        // θ=0.07 → 相关时间 ≈14s。桶间隔 10s，e^(-0.7)≈0.5，相邻桶仍有明显惯性。
-        // 早先用 θ=0.20（相关时间 5s），10 秒粒度下已经衰减到 0.14，等于白噪声。
-        // θ=0.07（相关时间 14s）保留惯性；σ 必须够大，否则序列被积分平滑成
-        // 近乎常数（实测标准差 0.86 步 / 2.7%），真人 10 秒步数有 5~10% 抖动。
-        0.07,
-        3.2,
-        100.0,
-        215.0,
-    );
+        ou_cadence_series(
+            &cad_targets,
+            &dts,
+            p.seed.wrapping_add(1),
+            0.07,
+            5.2,
+            // 回放模式下真机计步器停步不停表（最低 102.7 步/分），抖动下限
+            // 卡到 95；第四代（`PACE_NO_REPLAY=1`）保持原来的 15。
+            if super::replay::replay_enabled() {
+                95.0
+            } else {
+                15.0
+            },
+            220.0,
+        )
+    };
 
     // ③ 步幅：由等式反解，保证 v = cadence/60 * stride 成立
     let mut strides = Vec::with_capacity(speeds.len());
@@ -277,6 +293,57 @@ fn distribute_steps(
     let sum: f64 = acc.iter().sum();
     if sum > 0.0 && total_steps > 0 {
         let k = f64::from(total_steps) / sum;
+        for a in &mut acc {
+            *a *= k;
+        }
+    }
+
+    // 步幅口径护栏：App 的步幅曲线 = 桶位移 ÷ 桶步数。病态桶（位移趋零
+    // 而步数照常积分）的隐含步幅会掉到厘米级——真机从未出现这种值。
+    // 注意**起步压缩段不在此列**：真机起步 86 秒也只走 18.4m（GPS 未锁定
+    // 位移被过滤），起步桶的隐含步幅本来就是厘米级，是真机同款形态，
+    // 不能「修」。所以只拦位移 < 1m（真正站着不动）的桶：隐含步幅低于
+    // 0.30m 时按 位移/0.30 封顶，削掉的步数按余量摊给其余桶；摊派只搬家
+    // 不改总数，Σ 仍然精确等于 total_steps。
+    const STRIDE_FLOOR_M: f64 = 0.30;
+    const STILL_BUCKET_M: f64 = 1.0;
+    let dist_of = |i: usize| sb.get(i).map_or(0.0, |b| b.distance.max(0.0));
+    let cap_of = |i: usize| {
+        let d = dist_of(i);
+        if d < STILL_BUCKET_M {
+            d / STRIDE_FLOOR_M
+        } else {
+            f64::INFINITY
+        }
+    };
+    for _pass in 0..8 {
+        let mut excess = 0.0f64;
+        let mut headroom_sum = 0.0f64;
+        for (i, a) in acc.iter().enumerate() {
+            let cap = cap_of(i);
+            if *a > cap {
+                excess += *a - cap;
+            } else if cap.is_finite() {
+                headroom_sum += cap - *a;
+            }
+        }
+        if excess <= 1e-9 || headroom_sum <= 1e-9 {
+            break;
+        }
+        for (i, a) in acc.iter_mut().enumerate() {
+            let cap = cap_of(i);
+            if *a > cap {
+                *a = cap;
+            } else if cap.is_finite() {
+                *a += excess * (cap - *a) / headroom_sum;
+            }
+        }
+    }
+    // 浮点累加的 1e-9 级漂移以 total_steps 为准再归一一次
+    // （摊派本身守恒，这一步通常是无操作）。
+    let sum2: f64 = acc.iter().sum();
+    if sum2 > 0.0 && total_steps > 0 {
+        let k = f64::from(total_steps) / sum2;
         for a in &mut acc {
             *a *= k;
         }
@@ -553,10 +620,10 @@ pub fn validate(r: &SimResult, p: &SimParams) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// 慢速跑（巡航 <2.0 m/s）的步频不跟瞬时速度扫：真机慢跑步频顶在
-    /// 179 一带的稳值上（issue #7），速度起伏全由步幅吸收。
+    /// 慢速跑的步频跟随瞬时速度（2026-12 设备口径：步频柱 106~160 随速度
+    /// 摆动），均值落在 gait(巡航) 一带，步幅由等式吸收剩余起伏。
     #[test]
-    fn slow_run_cadence_is_pinned_and_stride_absorbs() {
+    fn slow_run_cadence_follows_speed_and_stride_absorbs() {
         // 12:00/km：118 个 4.91s 网格点（≈575s），每段 6.84m（≈800m），
         // 时间轴与里程、巡航速度互相自洽
         let n = 118;
@@ -580,24 +647,114 @@ mod tests {
         let sim = simulate(&pts, &sp).expect("simulate");
         let mean_cad = sim.cadences.iter().sum::<f64>() / sim.cadences.len() as f64;
         assert!(
-            (165.0..=185.0).contains(&mean_cad),
-            "慢速跑平均步频 {mean_cad:.1} 应在 179 一带（真机 179），不是 100 出头"
+            (108.0..=126.0).contains(&mean_cad),
+            "慢速跑平均步频 {mean_cad:.1} 应在 gait(1.39)=117 一带（2026-12 标定）"
         );
         let stride_mean = sim.strides.iter().sum::<f64>() / sim.strides.len() as f64;
         assert!(
-            (0.40..=0.62).contains(&stride_mean),
-            "慢速跑平均步幅 {stride_mean:.3} 应在 0.47 一带（真机 0.47m），不是 0.7+"
+            (0.62..=0.80).contains(&stride_mean),
+            "慢速跑平均步幅 {stride_mean:.3} 应在 0.71 一带（2026-12 标定），不是 0.47"
         );
-        // 步频序列的离散度：顶在稳值上，OU 只带小抖动
+        // 步频序列的离散度：OU 惯性保留（θ=0.07），不退化成白噪声
         let sd = {
             let m = mean_cad;
             (sim.cadences.iter().map(|c| (c - m) * (c - m)).sum::<f64>()
                 / sim.cadences.len() as f64)
                 .sqrt()
         };
+        assert!(sd < 25.0, "步频 sd {sd:.1} 过大：OU 惯性丢失，退化成白噪声");
+    }
+
+    /// 端到端形态体检：真机模板回放的整体输出要落在真机图表统计量内。
+    ///
+    /// 用操场轨迹跑 2.49km / 24'35"（真机 2026-12-14 记录的参数），走
+    /// `sample_by_time` → `simulate` 全链路，对照真机截图的数字：
+    /// 配速均值 ±10%、踱步窗口（红刺来源）、步频 ≥95、桶级隐含步幅
+    /// 不出厘米级穿帮。
+    #[test]
+    fn replay_end_to_end_matches_real_device_charts() {
+        use super::super::buckets::speed_buckets;
+        use super::super::geo::path_length;
+
+        let total_m = 2490.0;
+        let total_sec = 1475i64;
+        let start_ms = 1_765_000_000_000i64;
+        let spec = super::super::StadiumSpec::new(30.5, 104.0).with_lane(1);
+        let lap = super::super::lap_length(1);
+        let xy = super::super::stadium_track(&spec, total_m / lap, 5.0);
+        let times =
+            super::super::sample_times(total_sec, start_ms, super::super::SAMPLE_INTERVAL_SEC);
+        let tps = super::super::sample_by_time(
+            &xy,
+            &times,
+            start_ms as u64,
+            &super::super::KinParams::default(),
+            1.0,
+            8.0,
+            &[],
+            &[],
+        );
+        assert!(tps.len() > 250, "采样点过少：{}", tps.len());
+        let real_len = path_length(&tps.iter().map(|q| (q.lat, q.lon)).collect::<Vec<_>>());
+
+        // 5s 采样点几何速度（speed 字段的来源）
+        let step_v: Vec<f64> = tps
+            .windows(2)
+            .map(|w| {
+                let dt = (w[1].time_ms - w[0].time_ms) as f64 / 1000.0;
+                super::super::geo::distance((w[0].lat, w[0].lon), (w[1].lat, w[1].lon)) / dt
+            })
+            .collect();
+        // 红刺：瞬时配速 > 15 min/km（v < 1.11 m/s）的采样点
+        let spikes = step_v.iter().filter(|&&v| v < 1.11).count();
         assert!(
-            sd < 25.0,
-            "步频 sd {sd:.1} 过大：瞬时速度不该拖着步频来回扫"
+            spikes >= 10,
+            "红刺过少（{spikes} 点 < 1.11 m/s）：停步/踱步窗口丢失"
+        );
+        assert!(spikes <= 120, "红刺过多（{spikes}）：配速主体被吞掉");
+
+        let pts3: Vec<(f64, f64, i64)> = tps.iter().map(|q| (q.lat, q.lon, q.time_ms)).collect();
+        let sp = SimParams {
+            total_distance_m: real_len,
+            total_sec,
+            start_ms,
+            seed: start_ms as u64,
+            ..Default::default()
+        };
+        let r = simulate(&pts3, &sp).unwrap();
+        let errs = validate(&r, &sp);
+        assert!(errs.is_empty(), "自洽性检查失败: {errs:?}");
+
+        // 步频：真机 103~218，均值 129
+        let cmin = r.cadences.iter().copied().fold(f64::MAX, f64::min);
+        let cmean = r.cadences.iter().sum::<f64>() / r.cadences.len() as f64;
+        assert!(cmin >= 90.0, "逐点步频最低 {cmin:.1}，真机最低 102.7");
+        assert!(
+            (110.0..=150.0).contains(&cmean),
+            "平均步频 {cmean:.1} 偏离真机 129 太远"
+        );
+
+        // 桶级隐含步幅（App 步幅图 = 桶位移 ÷ 桶步数）：真机 0.50~1.14m，
+        // 起步压缩段除外
+        let sb = speed_buckets(&pts3, start_ms, total_sec);
+        let mut min_stride = f64::INFINITY;
+        for (b, s) in r.step_buckets.iter().zip(sb.iter()).skip(40) {
+            if b.steps_num > 3 {
+                let stride = s.distance / f64::from(b.steps_num);
+                min_stride = min_stride.min(stride);
+            }
+        }
+        assert!(
+            min_stride >= 0.28,
+            "桶级隐含步幅 {min_stride:.3}m 掉进厘米级穿帮（真机最低 0.50）"
+        );
+
+        // 平均配速贴目标（±10%）
+        let v_mean = r.speeds.iter().sum::<f64>() / r.speeds.len() as f64;
+        let v0 = real_len / total_sec as f64;
+        assert!(
+            (v_mean - v0).abs() / v0 < 0.10,
+            "平均速度 {v_mean:.3} vs 目标 {v0:.3} 偏差超 10%——k 标定失准"
         );
     }
 
@@ -698,6 +855,39 @@ mod tests {
         let mut p = params();
         p.total_sec = 0;
         assert!(simulate(&straight_track(10, 100), &p).is_err());
+    }
+
+    /// 步幅口径护栏：步频桶的隐含步幅（桶位移 ÷ 桶步数）不得掉到厘米级。
+    /// 步行深谷桶的隐含步幅 ~0.19m（真机慢走同款），起步压缩段厘米级
+    /// 是真机同款形态不拦；只有病态桶（位移趋零、步数照常）会被封顶。
+    #[test]
+    fn step_bucket_implied_stride_has_floor() {
+        let pts = straight_track(900, 2170); // 36 分钟 / ~4.5km
+        let sp = SimParams {
+            total_distance_m: 4490.0,
+            total_sec: 2170,
+            start_ms: 1_730_000_000_000,
+            target_steps: None,
+            seed: 11,
+            kin: KinParams {
+                walk_gain: 1.0,
+                ..Default::default()
+            },
+            v_floor: 0.5,
+            v_ceil: 6.0,
+        };
+        let r = simulate(&pts, &sp).unwrap();
+        let mut min_stride = f64::INFINITY;
+        for (b, sb) in r.step_buckets.iter().zip(r.speed_buckets.iter()).skip(34) {
+            if b.steps_num > 3 {
+                let s = sb.distance / f64::from(b.steps_num);
+                min_stride = min_stride.min(s);
+            }
+        }
+        assert!(
+            min_stride >= 0.15,
+            "起步窗口外最小隐含步幅 {min_stride:.3}m 低于 0.15，步幅图会出现异常尖刺"
+        );
     }
 
     // ---- merged from former `mod time_precision_tests` ----

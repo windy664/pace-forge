@@ -364,6 +364,25 @@ pub(crate) fn device_id_path_in(base: &std::path::Path, scope: &str) -> std::pat
     base.join(name)
 }
 
+/// 把设备号写回 `<base>/.pace-forge-device-id[-<scope>]`（迁移包导入用）。
+///
+/// 只接受 32 位十六进制：迁移包是可编辑的文本，别的形态写进去只会让服务端
+/// 判「设备非法」，还不如当场报错。
+pub(crate) fn write_device_id_in(
+    base: &std::path::Path,
+    scope: &str,
+    id: &str,
+) -> Result<(), Error> {
+    let t = id.trim();
+    if t.len() != 32 || !t.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(crate::error::ErrorKind::client(format!(
+            "设备号必须是 32 位十六进制，收到 {t:?}"
+        )));
+    }
+    let path = device_id_path_in(base, scope);
+    crate::api::session::write_file_private(&path, t.as_bytes())
+}
+
 /// 同上，但 HOME 基目录由调用方指定（测试注入隔离目录用）。
 ///
 /// 写盘走 `session::write_file_private`：父目录不存在时自己建（`$HOME` 正常
@@ -378,6 +397,25 @@ pub(crate) fn persistent_device_id_in(base: &std::path::Path, scope: &str) -> St
         }
     }
 
+    // One-time migration (#101/#102): before per-account scoping, every login
+    // used the default device file. Upgrading must not silently swap the
+    // device for the account that owns it -- the server reads that as a new
+    // phone and answers 10121. The first account to log in after the upgrade
+    // inherits the default device (a marker file records the claim); later
+    // accounts get fresh ones on purpose, because copying the same id to
+    // every account would re-create the shared-device signal that batch
+    // review looks at. Orphan uid-scoped files left by the old buggy path
+    // are ignored -- they never were a stable device either.
+    if !scope.is_empty()
+        && let Some(id) = read_device_file(&device_id_path_in(base, ""))
+        && claim_migration_marker(base)
+    {
+        if let Err(e) = crate::api::session::write_file_private(&path, id.as_bytes()) {
+            eprintln!("[client] 设备标识迁移写盘失败 {}: {e}", path.display());
+        }
+        return id;
+    }
+
     let id = random_hex32();
     // 写盘失败不能阻断本次运行，但必须落一条告警：静默丢掉的话，下次启动
     // 读不到文件会另换随机 device_id，服务端判「新设备」撞 10121。
@@ -385,6 +423,36 @@ pub(crate) fn persistent_device_id_in(base: &std::path::Path, scope: &str) -> St
         eprintln!("[client] 设备标识写盘失败 {}: {e}", path.display());
     }
     id
+}
+
+/// Claim the one-time migration, atomically.
+///
+/// Two accounts logging in at the same moment (login-all, or a console request
+/// landing while the CLI runs) must not both inherit the default device. The
+/// marker is created with `create_new`, so exactly one caller wins; everyone
+/// else generates a fresh id. A marker that already exists means the default
+/// device has been handed out and must never be handed out again.
+fn claim_migration_marker(base: &std::path::Path) -> bool {
+    let marker = base.join(".pace-forge-device-migrated");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+    {
+        Ok(mut f) => {
+            use std::io::Write;
+            let _ = f.write_all(b"1");
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Read a device file, returning `None` unless it holds a valid 32-hex id.
+fn read_device_file(path: &std::path::Path) -> Option<String> {
+    let s = std::fs::read_to_string(path).ok()?;
+    let t = s.trim().to_string();
+    (t.len() == 32 && t.chars().all(|c| c.is_ascii_hexdigit())).then_some(t)
 }
 
 /// 8 位十六进制摘要，用来给每个账号派生一个独立的设备文件。
@@ -884,6 +952,76 @@ mod tests {
         );
     }
 
+    /// 升级迁移（#101/#102）：默认设备文件存在时，升级后第一个登录的账号
+    /// 沿用旧设备，避免服务端判「换手机」撞 10121；第二个账号必须拿新设备，
+    /// 不能把同一台设备复制给所有账号。
+    #[test]
+    fn first_scoped_account_inherits_default_device_once() {
+        let t = TestDir::new("client-device-migrate");
+        let old_id = "0123456789abcdef0123456789abcdef";
+        let default_path = device_id_path_in(t.home(), "");
+        std::fs::write(&default_path, old_id).unwrap();
+
+        // 第一个账号：沿用默认设备
+        assert_eq!(persistent_device_id_in(t.home(), "13800000000"), old_id);
+        assert!(t.home().join(".pace-forge-device-migrated").exists());
+
+        // 第二个账号：必须是新设备，不能再拿到默认值
+        let second = persistent_device_id_in(t.home(), "13900000000");
+        assert_ne!(second, old_id, "默认设备只能迁移给第一个账号");
+        assert_eq!(second.len(), 32);
+
+        // 第一个账号重复读仍稳定
+        assert_eq!(persistent_device_id_in(t.home(), "13800000000"), old_id);
+    }
+
+    /// 迁移认领必须是原子的：多个账号同时首次登录，默认设备只能给其中一个。
+    #[test]
+    fn migration_hands_the_default_device_to_exactly_one_account() {
+        let t = TestDir::new("client-device-migrate-race");
+        let old_id = "0123456789abcdef0123456789abcdef";
+        std::fs::write(device_id_path_in(t.home(), ""), old_id).unwrap();
+
+        let base = t.home().to_path_buf();
+        let handles: Vec<_> = ["13800000000", "13900000000", "13812348888"]
+            .iter()
+            .map(|scope| {
+                let base = base.clone();
+                let scope = (*scope).to_string();
+                std::thread::spawn(move || persistent_device_id_in(&base, &scope))
+            })
+            .collect();
+        let ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        assert_eq!(
+            ids.iter().filter(|id| *id == old_id).count(),
+            1,
+            "默认设备只能迁移给一个账号，其余必须是各自新生成的"
+        );
+        assert!(ids.iter().all(|id| id.len() == 32));
+    }
+
+    /// 没有默认设备文件（全新安装）时不迁移，直接生成账号专属设备。
+    #[test]
+    fn migration_skipped_without_default_device() {
+        let t = TestDir::new("client-device-migrate-fresh");
+        let id = persistent_device_id_in(t.home(), "13800000000");
+        assert_eq!(id.len(), 32);
+        assert!(!t.home().join(".pace-forge-device-migrated").exists());
+    }
+
+    /// 旧 bug 留下的 uid 作用域孤儿文件不能挡住迁移：它们从来不是稳定设备。
+    #[test]
+    fn orphan_uid_files_do_not_block_migration() {
+        let t = TestDir::new("client-device-migrate-orphan");
+        let old_id = "fedcba9876543210fedcba9876543210";
+        std::fs::write(device_id_path_in(t.home(), ""), old_id).unwrap();
+        // 模拟旧路径按 uid 派生出的孤儿文件
+        std::fs::write(device_id_path_in(t.home(), "some-uid"), old_id).unwrap();
+
+        assert_eq!(persistent_device_id_in(t.home(), "13800000000"), old_id);
+    }
+
     /// 设备标识落盘失败时本次运行仍要拿到合法的 32 位 hex id，不能 panic。
     #[test]
     #[cfg(unix)]
@@ -970,11 +1108,11 @@ mod tests {
             ),
             "归类: {e:?}"
         );
-        // 别的非零码仍然走分类：10121 归认证问题，不被集群故障吞掉
+        // 别的非零码仍然走分类：10121 归设备锁，不被集群故障吞掉
         let e2 = expect_ok(r#"{"error":10121,"message":"设备异常"}"#).unwrap_err();
         assert!(
-            matches!(e2, ErrorKind::Auth(_)),
-            "10121 应归类为认证问题：{e2}"
+            matches!(e2, ErrorKind::DeviceLock(_)),
+            "10121 应归类为设备锁：{e2}"
         );
     }
 

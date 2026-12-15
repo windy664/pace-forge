@@ -204,6 +204,36 @@ fn tile_path_in(base: &std::path::Path, x: i32, y: i32) -> PathBuf {
     cache_dir_in(base).join(format!("{ZOOM}_{x}_{y}.png"))
 }
 
+/// 瓦片请求用的 agent：与提交链路共用信任根和出口代理。
+///
+/// 裸 `ureq::get` 用的是 `native-certs` 系统根库，而 Android 上没有
+/// `/etc/ssl/certs`，根库为空，所有 HTTPS 瓦片都会失败（#98 之后用户
+/// 在手机上看到的「6×6 张瓦片全部拉取失败」）。这里统一走
+/// [`crate::api::egress::agent`]：内置 Mozilla 根 ∪ 系统存储 ∪ `PACE_EXTRA_CA`，
+/// 并跟随网页里保存的出口代理。
+///
+/// agent 按代理地址缓存，代理改动后下一次取瓦片才换新 agent；
+/// `ureq::Agent` 内部是 `Arc`，克隆代价可以忽略。
+fn tile_agent() -> ureq::Agent {
+    /// 缓存键：代理地址（`None` = 直连）。
+    type Key = Option<String>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(Key, ureq::Agent)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let key = crate::api::egress::current_proxy();
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((k, a)) = guard.as_ref()
+        && *k == key
+    {
+        return a.clone();
+    }
+    let agent = crate::api::egress::agent(TILE_TIMEOUT);
+    *guard = Some((key, agent.clone()));
+    agent
+}
+
 /// 拉一张瓦片，失败换子域重试。
 ///
 /// 缓存**不设过期**：底图变化极慢，所以只看文件在不在、长度够不够；空文件
@@ -239,7 +269,8 @@ fn fetch_tile_in(base: &std::path::Path, x: i32, y: i32) -> Result<image::RgbIma
         let mut got: Option<Vec<u8>> = None;
         for host in TILE_HOSTS {
             let url = format!("{host}&x={x}&y={y}&z={ZOOM}");
-            let resp = ureq::get(&url)
+            let resp = tile_agent()
+                .get(&url)
                 .set("User-Agent", "Mozilla/5.0 (compatible; pace-forge/0.1)")
                 .set("Referer", "https://www.amap.com/")
                 .timeout(TILE_TIMEOUT)
@@ -314,6 +345,15 @@ fn is_road(px: &[u8]) -> bool {
     let mn = px[0].min(px[1]).min(px[2]);
     let mx = px[0].max(px[1]).max(px[2]);
     mn >= 248 && (mx - mn) <= 6
+}
+
+/// 宽松一档：校园内部路常是 244~247 的浅灰，色差也更大一点。
+/// 只有严格阈值不够用时才走这条（背景通常是 240 或更暗，仍被排除）。
+#[inline]
+fn is_road_relaxed(px: &[u8]) -> bool {
+    let mn = px[0].min(px[1]).min(px[2]);
+    let mx = px[0].max(px[1]).max(px[2]);
+    mn >= 244 && (mx - mn) <= 10
 }
 
 /// 沿一个轴做膨胀。
@@ -647,6 +687,23 @@ fn trace_lines(bits: &[bool], w: usize, h: usize) -> Vec<Vec<(usize, usize)>> {
 /// 失败时返回 [`Error`]：`ErrorKind` 区分登录态、限频、网络、厂商拒绝、围栏几何
 /// 与本机 IO，调用方按类别决定提示与是否重试。
 pub fn fetch_roadnet(bbox: (f64, f64, f64, f64)) -> Result<RoadNet, Error> {
+    fetch_roadnet_with(bbox, false)
+}
+
+/// 同上，但把「路面」放宽到 `min(R,G,B) >= 244`。
+///
+/// 校园内部路经常是比纯白暗一档的浅灰（245/244/237），严格阈值会整片漏掉，
+/// 围栏里只剩主路、凑不够 300m，于是又退回几何规划。只在严格阈值失败或
+/// 覆盖太短时当兜底用，正常瓦片不受影响。
+///
+/// # Errors
+///
+/// 与 [`fetch_roadnet`] 相同，外加上限与空掩膜。
+pub fn fetch_roadnet_relaxed(bbox: (f64, f64, f64, f64)) -> Result<RoadNet, Error> {
+    fetch_roadnet_with(bbox, true)
+}
+
+fn fetch_roadnet_with(bbox: (f64, f64, f64, f64), relaxed: bool) -> Result<RoadNet, Error> {
     let (min_lat, min_lon, max_lat, max_lon) = bbox;
     if !(min_lat < max_lat && min_lon < max_lon) {
         return Err(ErrorKind::fence("bbox 非法".into()));
@@ -676,6 +733,9 @@ pub fn fetch_roadnet(bbox: (f64, f64, f64, f64)) -> Result<RoadNet, Error> {
     let h = ny * 256;
     let mut bits = vec![false; w * h];
     let mut failed = 0usize;
+    // 第一张瓦片的真实错误：后面 35 张会命中冷却直接失败，只剩「冷却中」，
+    // 不带出第一条就没法判断是 DNS、TLS 还是超时。
+    let mut first_err: Option<String> = None;
 
     for (i, tx) in (tx0..=tx1).enumerate() {
         for (j, ty) in (ty0..=ty1).enumerate() {
@@ -684,19 +744,33 @@ pub fn fetch_roadnet(bbox: (f64, f64, f64, f64)) -> Result<RoadNet, Error> {
                     let (ox, oy) = (i * 256, j * 256);
                     for py in 0..256usize {
                         for px in 0..256usize {
-                            if is_road(&img.get_pixel(px as u32, py as u32).0) {
+                            let px_rgb = &img.get_pixel(px as u32, py as u32).0;
+                            let on_road = if relaxed {
+                                is_road_relaxed(px_rgb)
+                            } else {
+                                is_road(px_rgb)
+                            };
+                            if on_road {
                                 bits[(oy + py) * w + ox + px] = true;
                             }
                         }
                     }
                 }
-                Err(_) => failed += 1,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e.to_string());
+                    }
+                    failed += 1;
+                }
             }
         }
     }
 
     if failed == nx * ny {
-        return Err(ErrorKind::network(format!("{nx}×{ny} 张瓦片全部拉取失败")));
+        let why = first_err.unwrap_or_else(|| "原因未知".into());
+        return Err(ErrorKind::network(format!(
+            "{nx}×{ny} 张瓦片全部拉取失败（首张：{why}）"
+        )));
     }
     let raw = bits.iter().filter(|v| **v).count();
     if raw < 200 {
@@ -750,7 +824,8 @@ pub fn fetch_roadnet(bbox: (f64, f64, f64, f64)) -> Result<RoadNet, Error> {
     let total: usize = segments.iter().map(|s| s.points.len()).sum();
     Ok(RoadNet {
         source: format!(
-            "高德瓦片 z{ZOOM} · {nx}×{ny} 张 · {before} 段→合并后 {} 段 / {total} 点",
+            "高德瓦片 z{ZOOM}{} · {nx}×{ny} 张 · {before} 段→合并后 {} 段 / {total} 点",
+            if relaxed { "（宽松掩膜）" } else { "" },
             segments.len()
         ),
         segments,

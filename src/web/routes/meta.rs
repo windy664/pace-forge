@@ -347,6 +347,166 @@ pub(crate) fn handle_device_put(
     )
 }
 
+/// 自动匹配真机机型：`POST /api/device/auto`。
+///
+/// 只改 `cpuModel`，**不动设备号**（换 `device_id` 会撞 `10121` 锁号）。
+/// `all=true` 给账号池里每个账号分配互不重复的机型，避免多账号同机型成片；
+/// `onlyUnbound` 默认跳过已经绑过真机的账号。挑选按 `scope + 时间盐` 哈希，
+/// 同一账号连点两次会换一台，多账号之间不会撞。
+pub(crate) fn handle_device_auto(
+    request: tiny_http::Request,
+    state: Shared,
+    body: &Value,
+) -> Result<(), Error> {
+    use crate::api::{client, device_table};
+    use sha2::{Digest, Sha256};
+
+    let all_mode = body.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let only_unbound = body
+        .get("onlyUnbound")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let salt = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| u64::try_from(d.as_millis()).unwrap_or(1));
+
+    // 候选池：面板推荐的那批主流真机；不够再退回整个目录。
+    let pool: Vec<(String, device_table::CatalogEntry)> = {
+        let mut p = device_table::suggested(64);
+        if p.len() < 8 {
+            p = device_table::catalog()
+                .iter()
+                .take(64)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+        }
+        p
+    };
+    if pool.is_empty() {
+        return json_err(request, "内置机型库为空，无法自动匹配");
+    }
+    let pick = |scope: &str, nonce: u64, taken: &[String]| -> Option<(String, String, String)> {
+        let free: Vec<&(String, device_table::CatalogEntry)> = pool
+            .iter()
+            .filter(|(m, _)| !taken.iter().any(|x| x.eq_ignore_ascii_case(m)))
+            .collect();
+        let candidates: Vec<&(String, device_table::CatalogEntry)> = if free.is_empty() {
+            pool.iter().collect()
+        } else {
+            free
+        };
+        let mut h = Sha256::new();
+        h.update(scope.as_bytes());
+        h.update(b":");
+        h.update(nonce.to_le_bytes());
+        let d = h.finalize();
+        let raw = u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
+        let idx = usize::try_from(raw % candidates.len() as u64).unwrap_or(0);
+        let (model, entry) = candidates[idx];
+        Some((model.clone(), entry.name.clone(), entry.brand.clone()))
+    };
+    let cpu_of = |model: &str| client::resolve_cpu_model(Some(model));
+
+    if !all_mode {
+        let (scope, taken) = {
+            let st = lock_state(&state);
+            let Some(cur) = st.current_account() else {
+                return json_err(request, "请先登录再自动匹配机型");
+            };
+            let mut ex = Vec::new();
+            for a in &st.book.accounts {
+                if let Some(m) = client::account_model(&device_scope(&a.id)) {
+                    ex.push(m);
+                }
+            }
+            (device_scope(&cur.id), ex)
+        };
+        let Some((model, name, brand)) = pick(&scope, salt, &taken) else {
+            return json_err(request, "内置机型库为空，无法自动匹配");
+        };
+        if let Err(e) = client::save_account_model(&scope, Some(&model)) {
+            return json_err_kind(request, &e);
+        }
+        lock_state(&state).rebuild_client(&scope);
+        let cpu = cpu_of(&model);
+        return json_ok(
+            request,
+            json!({
+                "model": model,
+                "name": name,
+                "brand": brand,
+                "cpuModel": cpu,
+                "note": format!("已自动匹配真机：{brand} {name}（{cpu}），device_id 未变"),
+            }),
+        );
+    }
+
+    let targets: Vec<(String, String, String)> = {
+        let st = lock_state(&state);
+        st.book
+            .accounts
+            .iter()
+            .map(|a| (a.id.clone(), a.label(), device_scope(&a.id)))
+            .collect()
+    };
+    if targets.is_empty() {
+        return json_err(request, "当前账号池为空");
+    }
+    let mut taken: Vec<String> = Vec::new();
+    let mut need: Vec<(String, String, String)> = Vec::new();
+    let mut skipped = 0usize;
+    for (id, label, sc) in targets {
+        let existing = client::account_model(&sc);
+        let bound = existing
+            .as_deref()
+            .is_some_and(|m| cpu_of(m) != device_table::ABI_FALLBACK);
+        if only_unbound && bound {
+            if let Some(m) = existing {
+                taken.push(m);
+            }
+            skipped += 1;
+        } else {
+            need.push((id, label, sc));
+        }
+    }
+    let mut items: Vec<Value> = Vec::new();
+    let mut rebuilt: Vec<String> = Vec::new();
+    for (idx, (id, label, sc)) in need.into_iter().enumerate() {
+        let Some((model, name, brand)) = pick(&sc, salt.wrapping_add(idx as u64), &taken) else {
+            continue;
+        };
+        if let Err(e) = client::save_account_model(&sc, Some(&model)) {
+            return json_err_kind(request, &e);
+        }
+        let cpu = cpu_of(&model);
+        taken.push(model.clone());
+        rebuilt.push(sc);
+        items.push(json!({
+            "id": id, "label": label, "model": model, "brand": brand, "name": name,
+            "cpuModel": cpu, "osVersion": "13",
+        }));
+    }
+    if !rebuilt.is_empty() {
+        let mut st = lock_state(&state);
+        for sc in &rebuilt {
+            st.rebuild_client(sc);
+        }
+    }
+    json_ok(
+        request,
+        json!({
+            "total": items.len() + skipped,
+            "assigned": items.len(),
+            "skipped": skipped,
+            "items": items,
+            "note": format!(
+                "已为 {} 个账号分配互不重复的真机机型（跳过 {} 个已绑定账号），device_id 均保持不变",
+                items.len(), skipped
+            ),
+        }),
+    )
+}
+
 /// 网络自检：分别探 Overpass 三个端点和高德瓦片，各自报耗时与错误。
 ///
 /// 生成轨迹卡在「拉路网 / 建筑 / 瓦片」时，最需要回答的是「到底哪条不通」。

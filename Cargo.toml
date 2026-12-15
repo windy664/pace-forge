@@ -36,7 +36,7 @@ toml = "1.1.4"
 
 [package]
 name = "pace-forge"
-version = "0.1.16"
+version = "0.2.1"
 edition = "2024"
 # 依赖链把 icu_* 钉在 1.88（idna → url → ureq），低于这个版本直接编译不过。
 rust-version = "1.88"
@@ -51,9 +51,26 @@ crate-type = ["rlib"]
 [features]
 default = ["cli"]
 cli = []
+# 桌面窗口：Windows 上把控制台装进 WebView2 窗口，双击 exe 即用，不经浏览器。
+# 只在 Windows 目标上引入依赖，Linux/musl 构建照旧，不拖 webkit2gtk。
+desktop = ["dep:wry", "dep:tao"]
 
 [[bin]]
 name = "pace-forge"
+
+# 双击用的窗口外壳，与 `pace-forge` 共用同一个库；没有命令行入口。
+[[bin]]
+name = "pace-forge-desktop"
+path = "src/bin/pace-forge-desktop.rs"
+required-features = ["desktop"]
+
+[target.'cfg(windows)'.build-dependencies]
+# 给 exe 嵌图标与 VERSIONINFO（文件属性里的版本、产品名）。
+winres = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+wry = { version = "0.58", optional = true }
+tao = { version = "0.38", optional = true }
 
 [dependencies]
 # --- 配置层 ---
@@ -86,6 +103,7 @@ webpki-roots = "1.0"
 # OBS 明细要 gzip+base64
 flate2 = "1"
 rand = "0.10"
+rust-embed = "8.14.0"
 
 [profile.release]
 opt-level = "z"

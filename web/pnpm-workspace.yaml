@@ -1,0 +1,4 @@
+# pnpm 12 起，依赖构建许可从 package.json 的 pnpm 字段迁到这里。
+# esbuild 的 postinstall 负责放置平台二进制；不放行会让 vite 构建失败。
+allowBuilds:
+  esbuild: true

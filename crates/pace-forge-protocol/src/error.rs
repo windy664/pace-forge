@@ -21,9 +21,15 @@
 /// CLI 退出码分流使用。
 #[derive(Debug, thiserror::Error)]
 pub enum ErrorKind {
-    /// 登录态/凭据问题(未登录、token 失效、异地登录挤下线)。
+    /// 登录态/凭据问题(未登录、token 失效、手机号或密码错误)。
     #[error("登录态无效或凭据缺失：{0}")]
     Auth(String),
+    /// 单设备登录锁(`10121`):同一账号在别处登录,锁一小时。
+    ///
+    /// 与 [`ErrorKind::Auth`] 分开是因为调度器要把「设备锁」记成当天跳过、
+    /// 「凭据失效」记成等待重登;两者重试都会让锁定时长重新计时。
+    #[error("此账号已在其他设备登录(设备锁 10121):{0}")]
+    DeviceLock(String),
     /// 厂商拒绝:业务 error 码 + 原始 message。
     #[error("{}", protocol_display(code, msg))]
     Protocol {
@@ -93,7 +99,8 @@ impl ErrorKind {
     #[must_use]
     pub fn classify_vendor(code: i64, msg: &str) -> ErrorKind {
         match code {
-            10121 | 10175 => ErrorKind::Auth(msg.into()),
+            10121 => ErrorKind::DeviceLock(msg.into()),
+            10175 => ErrorKind::Auth(msg.into()),
             10603 => ErrorKind::RateLimit(msg.into()),
             _ => ErrorKind::Protocol {
                 code: Some(code),
@@ -110,7 +117,7 @@ impl ErrorKind {
     #[must_use]
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::Auth(_) => 401,
+            Self::Auth(_) | Self::DeviceLock(_) => 401,
             Self::RateLimit(_) => 429,
             Self::Protocol { .. } | Self::Network(_) | Self::Json(_) => 502,
             Self::Fence(_) => 400,
@@ -123,6 +130,7 @@ impl ErrorKind {
     pub fn message(&self) -> String {
         match self {
             ErrorKind::Auth(m)
+            | ErrorKind::DeviceLock(m)
             | ErrorKind::Network(m)
             | ErrorKind::RateLimit(m)
             | ErrorKind::Fence(m)
@@ -137,6 +145,7 @@ impl ErrorKind {
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::Auth(_) => "auth",
+            Self::DeviceLock(_) => "device-lock",
             Self::Protocol { .. } => "protocol",
             Self::Network(_) => "network",
             Self::RateLimit(_) => "rate_limit",
@@ -157,7 +166,7 @@ mod tests {
     fn vendor_codes_classify_once() {
         assert!(matches!(
             ErrorKind::classify_vendor(10121, "设备异常"),
-            ErrorKind::Auth(_)
+            ErrorKind::DeviceLock(_)
         ));
         // 10175 真机实测:手机号或密码错误,归认证问题
         assert!(matches!(
@@ -195,6 +204,7 @@ mod tests {
     #[test]
     fn http_status_mapping() {
         assert_eq!(ErrorKind::Auth("x".into()).http_status(), 401);
+        assert_eq!(ErrorKind::DeviceLock("x".into()).http_status(), 401);
         assert_eq!(ErrorKind::RateLimit("x".into()).http_status(), 429);
         assert_eq!(
             ErrorKind::Protocol {
@@ -217,6 +227,7 @@ mod tests {
     fn kind_names_are_stable() {
         let names = [
             ErrorKind::Auth("x".into()).kind_name(),
+            ErrorKind::DeviceLock("x".into()).kind_name(),
             ErrorKind::Protocol {
                 code: None,
                 msg: "x".into(),
@@ -233,6 +244,7 @@ mod tests {
             names,
             [
                 "auth",
+                "device-lock",
                 "protocol",
                 "network",
                 "rate_limit",

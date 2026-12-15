@@ -255,8 +255,10 @@ pub struct SubmitBodyWire {
     pub max_run_time: i32,
     /// 服务端从策略取，客户端传 0。
     pub min_steps: i32,
-    /// 策略串（服务端下发）。
-    pub policy: String,
+    /// 策略编号（服务端下发）。
+    ///
+    /// 真机 `UploadFormatEntity.policy` 是 `int`，报文里必须是数字。
+    pub policy: i64,
     /// 记录地址，真机空串。
     pub record_url: String,
     /// 场地 id，真机 0。
@@ -267,9 +269,9 @@ pub struct SubmitBodyWire {
     pub sel_distance: i64,
     /// 目标时长（秒）。
     pub sel_run_time: i64,
-    /// 选中账号的 unid。
-    pub selected_unid: String,
-    /// 两份脱壳证据冲突，暂发 `true`（见 `submit.rs` 里那段注释）。
+    /// 选中学校的 unid（真机 `int`，未选学校时发 0）。
+    pub selected_unid: i64,
+    /// 正常运行路径的发文值：实体里 `more` 的字段初始化就是 `true`（7.4.30）。
     pub more: bool,
     /// 签名原文（31 字段按固定顺序拼）。
     pub original_sign: String,
@@ -299,8 +301,8 @@ pub struct SubmitBodyWire {
     pub total_steps: i32,
     /// 总时长（秒）。
     pub total_time: i64,
-    /// 账号 uid。
-    pub uid: String,
+    /// 账号 uid（真机 `int`，报文里是数字）。
+    pub uid: i64,
     /// 未完成原因码，0 = 完成。
     pub un_complete_reason: i32,
     /// 未授权标记，真机 0。
@@ -426,13 +428,13 @@ mod tests {
             longitude: 104.0,
             max_run_time: 0,
             min_steps: 0,
-            policy: "p".into(),
+            policy: 1,
             record_url: String::new(),
             room_id: 0,
             segment_json: String::new(),
             sel_distance: 1800,
             sel_run_time: 600,
-            selected_unid: "88".into(),
+            selected_unid: 88,
             more: true,
             original_sign: String::new(),
             signature: String::new(),
@@ -448,7 +450,7 @@ mod tests {
             total_dis: 2000,
             total_steps: 2300,
             total_time: 720,
-            uid: "123456".into(),
+            uid: 123_456,
             un_complete_reason: 0,
             unauthorized: 0,
             use_mobility_tools: 0,
@@ -463,6 +465,10 @@ mod tests {
         // 整数就得是整数，不能因为结构体写错类型发成 2000.0
         assert_eq!(v["totalDis"], serde_json::json!(2000));
         assert_eq!(v["totalAscent"], serde_json::json!(0));
+        // 真机实体里 uid / selectedUnid / policy 是 int，报文里不能出现字符串
+        for k in ["uid", "selectedUnid", "policy"] {
+            assert!(v[k].is_i64(), "{k} 必须是数字，实际 {}", v[k]);
+        }
     }
 
     /// 单位 newtype 的口径与三档边界（`FIX-A2` 残差表）。

@@ -15,3 +15,8 @@ pace-forge-device-id*
 
 # 前端构建依赖与产物以外的中间物
 web/node_modules/
+web/tsconfig.tsbuildinfo
+
+# Android 打包的 Gradle 副产物（cargo build 触发 android 脚本时生成）
+android/.gradle/
+android/build/

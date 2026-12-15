@@ -127,7 +127,7 @@ const EXIT_AUTH: i32 = 4;
 fn exit_code_for(e: &pace_forge::error::Error) -> i32 {
     use pace_forge::error::ErrorKind;
     match e {
-        ErrorKind::Auth(_) => EXIT_AUTH,
+        ErrorKind::Auth(_) | ErrorKind::DeviceLock(_) => EXIT_AUTH,
         ErrorKind::RateLimit(_) => 5,
         ErrorKind::Network(_) => 6,
         ErrorKind::Protocol { .. } => 7,
@@ -150,6 +150,16 @@ fn main() {
         }
     };
     pace_forge::config::store(cfg);
+    // Windows 双击 exe（无参数）直接开窗口：这是桌面版的主入口。带参数时
+    // 行为与命令行完全一致，`web` 子命令仍由 `start-web.cmd` 使用。
+    #[cfg(all(windows, feature = "desktop"))]
+    if args.is_empty() {
+        if let Err(e) = pace_forge::desktop::run() {
+            eprintln!("桌面模式启动失败: {e}");
+            std::process::exit(exit_code_for(&e));
+        }
+        return;
+    }
     let cmd = args.first().map_or("web", std::string::String::as_str);
 
     match cmd {
@@ -187,10 +197,20 @@ fn main() {
             local_check(dist_km, dur_min);
         }
         "run" => {
+            let yes = args.iter().any(|a| a == "-y" || a == "--yes");
+            // run --preset <名字>：参数整份取自预设，位置参数不再生效。
+            if let Some(idx) = args.iter().position(|a| a == "--preset") {
+                let Some(name) = args.get(idx + 1) else {
+                    eprintln!("用法: pace-forge run --preset <名字> [-y]");
+                    std::process::exit(2);
+                };
+                let preset = load_preset_or_exit(name);
+                do_run_preset(&preset, yes);
+                return;
+            }
             let dist_km = parse_num(&args, 1, 2.0, "距离(km)");
             let dur_min = parse_num(&args, 2, 12.0, "时长(min)");
             let (dist_km, dur_min) = checked_km_min(dist_km, dur_min);
-            let yes = args.iter().any(|a| a == "-y" || a == "--yes");
             do_run(dist_km, dur_min, yes);
         }
         "run-free" => {
@@ -294,6 +314,9 @@ fn main() {
             }
         },
         "export-records" => do_export_records(&args[1..]),
+        "schedule" => do_schedule(&args[1..]),
+        "backup" => do_backup(&args[1..]),
+        "preset" => do_preset(&args[1..]),
         "version" | "-V" | "--version" => {
             println!("pace-forge {}", pace_forge::VERSION);
         }
@@ -335,6 +358,13 @@ fn main() {
             println!(
                 "  pace-forge tracks <json> [--top N]  两两重合矩阵，区分同向与反向；--top 只看前 N 对"
             );
+            println!("  pace-forge schedule show       打印定时计划与今日状态");
+            println!("  pace-forge preset list|show|save|rm|reverse  常用路线预设");
+            println!("  pace-forge run --preset <名字> [-y]  按预设跑（参数整份取自预设）");
+            println!("  pace-forge backup export <文件>  导出口令加密的迁移包（换机搬家）");
+            println!("  pace-forge backup import <文件> [--overwrite]  导入迁移包");
+            println!("  pace-forge schedule import [--file 路径] [--replace]  从 crontab 生成计划");
+            println!("  pace-forge schedule spread [--gap 5] [--start 06:59]  预览一键分散的槽位");
             println!("  pace-forge version             版本号");
             println!();
             println!("规则：开始 + 用时 + 5s 余量 ≤ 现在，最多往前补 3 天。");
@@ -360,13 +390,14 @@ fn dry_run(dist_km: f64, dur_min: f64) {
         eprintln!("未登录：先通过 Web 控制台登录一次（会话存在 $HOME/.pace-forge/session.json）");
         std::process::exit(EXIT_AUTH);
     }
-    let client =
-        pace_forge::api::client::Client::new(pace_forge::api::client::DeviceProfile::default())
-            .with_credentials(pace_forge::api::client::Credentials {
-                uid: Some(sess.uid.clone()),
-                token: Some(sess.token.clone()),
-                unid: Some(sess.unid.clone()),
-            });
+    let client = pace_forge::api::client::Client::new(
+        pace_forge::api::client::DeviceProfile::for_account(&sess.username),
+    )
+    .with_credentials(pace_forge::api::client::Credentials {
+        uid: Some(sess.uid.clone()),
+        token: Some(sess.token.clone()),
+        unid: Some(sess.unid.clone()),
+    });
 
     // 中心点必须从真实围栏反推。
     //
@@ -456,8 +487,14 @@ fn local_check(dist_km: f64, dur_min: f64) {
         &times,
         start_ms as u64,
         &KinParams::default(),
-        1.0,
-        8.0,
+        // 学校规则的配速区间换算成速度：10'00" → 1.667 m/s，4'00" → 4.17 m/s。
+        //
+        // 早先这里是 1.0 / 8.0（测试夹具的值）。用那个做离线体检，快侧上限被
+        // 放到 8 m/s（2'05"/km，学校根本不允许），越界全部放过去——实测同一次
+        // 生成，1.0/8.0 下报「快桶 0%」，换成真实区间的 4.17 立刻现出「快桶
+        // 25.7%」。诊断口径必须跟生产一致，否则体检查不出真问题。
+        1000.0 / (10.0 * 60.0),
+        1000.0 / (4.0 * 60.0),
         &[],
         &[],
     );
@@ -508,6 +545,51 @@ fn local_check(dist_km: f64, dur_min: f64) {
     println!("  总步数      {}", sim.total_steps);
     println!("  平均步频    {:.1} 步/分", sim.avg_cadence);
 
+    // 逐点/逐桶导出（PACE_CHECK_DUMP=<path>）：离线形态分析用，不设就不写。
+    if let Ok(path) = std::env::var("PACE_CHECK_DUMP") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::File::create(&path) {
+            let _ = writeln!(f, "i,t_sec,dd_m,speed,cadence,stride_m");
+            for i in 0..pts3.len() {
+                let dd = if i == 0 {
+                    0.0
+                } else {
+                    pace_forge::track::geo::distance(
+                        (pts3[i - 1].0, pts3[i - 1].1),
+                        (pts3[i].0, pts3[i].1),
+                    )
+                };
+                // 末点没有「下一段」，逐点派生量留空而不是写 NaN。
+                let cell = |v: Option<f64>, fmt: fn(f64) -> String| v.map_or_else(String::new, fmt);
+                let _ = writeln!(
+                    f,
+                    "{},{:.3},{:.3},{},{},{}",
+                    i,
+                    (pts3[i].2 - start_ms) as f64 / 1000.0,
+                    dd,
+                    cell(sim.speeds.get(i).copied(), |v| format!("{v:.4}")),
+                    cell(sim.cadences.get(i).copied(), |v| format!("{v:.2}")),
+                    cell(sim.strides.get(i).copied(), |v| format!("{v:.4}")),
+                );
+            }
+            drop(f);
+            if let Ok(mut g) = std::fs::File::create(format!("{path}.buckets.csv")) {
+                let _ = writeln!(g, "i,begin_sec,distance_m,state,steps");
+                for (i, b) in sim.speed_buckets.iter().enumerate() {
+                    let _ = writeln!(
+                        g,
+                        "{},{},{:.2},{},{}",
+                        i,
+                        (b.begin_time - start_ms) / 1000,
+                        b.distance,
+                        b.state,
+                        sim.step_buckets.get(i).map_or(-1, |s| s.steps_num),
+                    );
+                }
+            }
+        }
+    }
+
     // 反检测体检
     let rep = inspect(
         &pts3.iter().map(|(a, b, _)| (*a, *b)).collect::<Vec<_>>(),
@@ -542,6 +624,35 @@ fn local_check(dist_km: f64, dur_min: f64) {
             mx,
             avg
         );
+
+        // 前 24 桶的距离与配速分位：改速度模型后直接对着这组数看形态，
+        // 不用另写脚本。慢/快两侧的界线用学校规则的 10'00" 与 4'00"。
+        let first: Vec<String> = caps.iter().take(24).map(|d| format!("{d:.1}")).collect();
+        println!("  前 24 桶    {}", first.join(" "));
+        let mut paces: Vec<f64> = caps
+            .iter()
+            .map(|d| {
+                if *d > 0.05 {
+                    166.667 / d
+                } else {
+                    f64::INFINITY
+                }
+            })
+            .collect();
+        paces.sort_by(f64::total_cmp);
+        let n = paces.len();
+        let q = |r: f64| paces[((n as f64 - 1.0) * r) as usize];
+        println!(
+            "  配速分位    p5 {:.1}  p50 {:.1}  p95 {:.1}",
+            q(0.05),
+            q(0.50),
+            q(0.95)
+        );
+        println!(
+            "  越界桶      慢 >10' {} 个，快 <4' {} 个",
+            paces.iter().filter(|p| **p > 10.0).count(),
+            paces.iter().filter(|p| **p < 4.0).count()
+        );
     }
 }
 
@@ -550,7 +661,7 @@ fn local_check(dist_km: f64, dur_min: f64) {
 /// 密码在 accounts.json 里是加密存的，这里解出来直接用，不用重新输入。
 fn do_login(username: &str, password: &str) {
     use pace_forge::api::{client, login as login_api, session};
-    let mut c = client::Client::new(client::DeviceProfile::default());
+    let mut c = client::Client::new(client::DeviceProfile::for_account(username));
     match login_api::login(&mut c, username, password) {
         Ok(login_api::LoginOutcome::Ok(prof)) => {
             let creds = &c.creds;
@@ -613,7 +724,7 @@ fn do_relogin() {
         }
     };
 
-    let mut c = client::Client::new(client::DeviceProfile::default());
+    let mut c = client::Client::new(client::DeviceProfile::for_account(&acc.username));
     match login_api::login(&mut c, &acc.username, &password) {
         Ok(login_api::LoginOutcome::Ok(prof)) => {
             let creds = &c.creds;
@@ -677,13 +788,14 @@ fn do_logout() {
             s.username.clone(),
         )
     };
-    let mut client =
-        pace_forge::api::client::Client::new(pace_forge::api::client::DeviceProfile::default())
-            .with_credentials(pace_forge::api::client::Credentials {
-                token: Some(token),
-                uid: Some(uid),
-                unid: Some(unid),
-            });
+    let mut client = pace_forge::api::client::Client::new(
+        pace_forge::api::client::DeviceProfile::for_account(&username),
+    )
+    .with_credentials(pace_forge::api::client::Credentials {
+        token: Some(token),
+        uid: Some(uid),
+        unid: Some(unid),
+    });
 
     match pace_forge::api::login::logout(&mut client) {
         Ok(true) => println!("✅ 服务端已注销 {username}"),
@@ -755,13 +867,12 @@ fn do_review(n: u32) {
         eprintln!("未登录：先执行 `pace-forge web` 在网页里登录一次");
         std::process::exit(EXIT_AUTH);
     }
-    let c = client::Client::new(client::DeviceProfile::default()).with_credentials(
-        client::Credentials {
+    let c = client::Client::new(client::DeviceProfile::for_account(&sess.username))
+        .with_credentials(client::Credentials {
             uid: Some(sess.uid.clone()),
             token: Some(sess.token.clone()),
             unid: Some(sess.unid.clone()),
-        },
-    );
+        });
     let list = match records::list_records(&c, 1, n, 0) {
         Ok(v) => v,
         Err(e) => {
@@ -1105,13 +1216,12 @@ fn do_export_records(rest: &[String]) {
         eprintln!("未登录：先执行 `pace-forge web` 在网页里登录一次");
         std::process::exit(EXIT_AUTH);
     }
-    let c = client::Client::new(client::DeviceProfile::default()).with_credentials(
-        client::Credentials {
+    let c = client::Client::new(client::DeviceProfile::for_account(&sess.username))
+        .with_credentials(client::Credentials {
             uid: Some(sess.uid.clone()),
             token: Some(sess.token.clone()),
             unid: Some(sess.unid.clone()),
-        },
-    );
+        });
 
     let list = match records::list_records(&c, 1, n, 1) {
         Ok(v) => v,
@@ -1229,6 +1339,612 @@ fn log_export(i: usize, total: usize, rrid: Option<i64>, pts: usize) {
     );
 }
 
+/// 定时计划子命令：查看、从 crontab 导入、预览一键分散。
+/// `pace-forge backup export|import`：换机搬家。
+///
+/// 导出口令优先读 `PACE_BACKUP_PASS`（脚本/无终端时用），否则从标准输入读
+/// 一行。stdin 读口令会回显，这是已知取舍：本地终端场景比引入 tty 控制简单，
+/// 提示语里已经写明。
+/// `pace-forge preset ...`：常用路线预设的增删改查与反向。
+///
+/// 与网页「路线预设」共用 `presets.json`：网页按 ID 认人，命令行按名字。
+fn do_preset(rest: &[String]) {
+    use pace_forge::presets::{self, RoutePreset};
+    let sub = rest.first().map_or("list", std::string::String::as_str);
+    let flag = |key: &str| -> Option<String> {
+        rest.iter()
+            .position(|a| a == key)
+            .and_then(|i| rest.get(i + 1).cloned())
+    };
+    let save_or_exit = |list: &[RoutePreset]| {
+        if let Err(e) = presets::save_in(&pace_forge::api::session::data_dir(), list) {
+            eprintln!("写预设失败: {}", e.message());
+            std::process::exit(1);
+        }
+    };
+    match sub {
+        "list" => {
+            let list = presets::load();
+            if list.is_empty() {
+                println!("（没有预设）");
+                return;
+            }
+            println!(
+                "{:<18} {:>7} {:>11} {:<16} {:>4} {:>6}",
+                "名字", "里程km", "配速min/km", "模式", "道次", "点数"
+            );
+            for p in &list {
+                println!(
+                    "{:<18} {:>7.2} {:>5.1}-{:<5.1} {:<16} {:>4} {:>6}",
+                    p.name,
+                    p.distance,
+                    p.pace_min,
+                    p.pace_max,
+                    p.mode,
+                    p.lane,
+                    p.custom_path.len()
+                );
+            }
+        }
+        "show" => {
+            let Some(name) = rest.get(1) else {
+                eprintln!("用法: pace-forge preset show <名字>");
+                std::process::exit(2);
+            };
+            let list = presets::load();
+            let Some(p) = presets::find_by_name(&list, name) else {
+                eprintln!("没有这个预设：{name}");
+                std::process::exit(1);
+            };
+            match serde_json::to_string_pretty(p) {
+                Ok(j) => println!("{j}"),
+                Err(e) => {
+                    eprintln!("序列化失败: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "save" => {
+            let Some(name) = rest.get(1) else {
+                eprintln!(
+                    "用法: pace-forge preset save <名字> [--distance K] [--pace 5.5-6.6] \
+[--mode free|stadium|stadium_spatial|draw] [--lane N] [--sport 1|4] \
+[--path p.json] [--no-roads] [--alt 245-306] [--center lat,lng] [--end lat,lng]"
+                );
+                std::process::exit(2);
+            };
+            let mut list = presets::load();
+            // 同名即更新：没给的字段沿用旧值，改一个道次不用重填一份。
+            let old = presets::find_by_name(&list, name).cloned();
+            let num = |key: &str, default: f64| -> f64 {
+                match flag(key) {
+                    None => default,
+                    Some(raw) => match raw.parse::<f64>() {
+                        Ok(v) if v.is_finite() => v,
+                        _ => {
+                            eprintln!("参数错误：{key} 「{raw}」不是有效数字");
+                            std::process::exit(2);
+                        }
+                    },
+                }
+            };
+            let (pace_min, pace_max) = match flag("--pace") {
+                Some(raw) => parse_pair(&raw, "--pace"),
+                None => (
+                    old.as_ref().map_or(5.5, |p| p.pace_min),
+                    old.as_ref().map_or(6.6, |p| p.pace_max),
+                ),
+            };
+            let (alt_min, alt_max) = match flag("--alt") {
+                Some(raw) => {
+                    let (lo, hi) = parse_pair(&raw, "--alt");
+                    (Some(lo), Some(hi))
+                }
+                None => (
+                    old.as_ref().and_then(|p| p.alt_min),
+                    old.as_ref().and_then(|p| p.alt_max),
+                ),
+            };
+            let (center_lat, center_lng) = match flag("--center") {
+                Some(raw) => {
+                    let (lat, lng) = parse_pair(&raw, "--center");
+                    (Some(lat), Some(lng))
+                }
+                None => (
+                    old.as_ref().and_then(|p| p.center_lat),
+                    old.as_ref().and_then(|p| p.center_lng),
+                ),
+            };
+            let (end_lat, end_lng) = match flag("--end") {
+                Some(raw) => {
+                    let (lat, lng) = parse_pair(&raw, "--end");
+                    (Some(lat), Some(lng))
+                }
+                None => (
+                    old.as_ref().and_then(|p| p.end_lat),
+                    old.as_ref().and_then(|p| p.end_lng),
+                ),
+            };
+            let custom_path = match flag("--path") {
+                Some(path) => match load_points_file(&path) {
+                    Ok(v) => v.into_iter().map(|(lat, lng)| [lat, lng]).collect(),
+                    Err(e) => {
+                        eprintln!("读手绘轨迹失败: {e}");
+                        std::process::exit(1);
+                    }
+                },
+                None => old
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.custom_path.clone()),
+            };
+            let mut preset = RoutePreset {
+                id: old.as_ref().map_or_else(String::new, |p| p.id.clone()),
+                name: name.clone(),
+                sport_type: flag("--sport")
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .unwrap_or_else(|| old.as_ref().map_or(1, |p| p.sport_type)),
+                mode: flag("--mode")
+                    .or_else(|| old.as_ref().map(|p| p.mode.clone()))
+                    .unwrap_or_else(|| "free".into()),
+                lane: flag("--lane")
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .unwrap_or_else(|| old.as_ref().map_or(1, |p| p.lane)),
+                distance: num("--distance", old.as_ref().map_or(2.0, |p| p.distance)),
+                pace_min,
+                pace_max,
+                alt_min,
+                alt_max,
+                center_lat,
+                center_lng,
+                end_lat,
+                end_lng,
+                no_roads: if rest.iter().any(|a| a == "--no-roads") {
+                    true
+                } else {
+                    old.as_ref().is_some_and(|p| p.no_roads)
+                },
+                custom_path,
+                updated_at_ms: 0,
+            };
+            if let Err(e) = presets::validate(&mut preset) {
+                eprintln!("保存失败: {}", e.message());
+                std::process::exit(2);
+            }
+            let existed = old.is_some();
+            if let Some(slot) = list.iter_mut().find(|p| p.id == preset.id) {
+                *slot = preset;
+            } else {
+                if list.len() >= presets::MAX_PRESETS {
+                    eprintln!("预设最多 {} 条，先删掉旧的", presets::MAX_PRESETS);
+                    std::process::exit(2);
+                }
+                list.push(preset);
+            }
+            save_or_exit(&list);
+            println!("{}预设：{name}", if existed { "已更新" } else { "已保存" });
+        }
+        "rm" => {
+            let Some(name) = rest.get(1) else {
+                eprintln!("用法: pace-forge preset rm <名字>");
+                std::process::exit(2);
+            };
+            let mut list = presets::load();
+            let before = list.len();
+            list.retain(|p| p.name != *name);
+            if list.len() == before {
+                eprintln!("没有这个预设：{name}");
+                std::process::exit(1);
+            }
+            save_or_exit(&list);
+            println!("已删除预设：{name}");
+        }
+        "reverse" => {
+            let Some(name) = rest.get(1) else {
+                eprintln!("用法: pace-forge preset reverse <名字>");
+                std::process::exit(2);
+            };
+            let mut list = presets::load();
+            let Some(slot) = list.iter_mut().find(|p| p.name == *name) else {
+                eprintln!("没有这个预设：{name}");
+                std::process::exit(1);
+            };
+            if !presets::reverse(slot) {
+                eprintln!("预设「{name}」没有手绘轨迹，方向由规划器决定，无法反向");
+                std::process::exit(2);
+            }
+            let points = slot.custom_path.len();
+            save_or_exit(&list);
+            println!("已反向：{name}（{points} 个手绘点首尾互换）");
+        }
+        other => {
+            eprintln!("未知子命令：{other}\n用法: pace-forge preset list|show|save|rm|reverse");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// 读 `[[lat,lng], ...]` 的手绘轨迹文件（GCJ-02，与预设同口径）。
+fn load_points_file(path: &str) -> Result<Vec<(f64, f64)>, std::string::String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let raw: Vec<(f64, f64)> =
+        serde_json::from_str(&text).map_err(|e| format!("{path} 不是 [[lat,lng],...]：{e}"))?;
+    if raw.len() < 2 {
+        return Err(format!("{path} 至少要 2 个点"));
+    }
+    Ok(raw)
+}
+
+/// `--pace 5.5-6.6` / `--alt 245-306` / `--center 30.67,104.06` 这类两元参数。
+fn parse_pair(raw: &str, key: &str) -> (f64, f64) {
+    let bad = || -> ! {
+        eprintln!("参数错误：{key} 「{raw}」应写成 小-大 或  lat,lng");
+        std::process::exit(2);
+    };
+    let sep = if raw.contains(',') { ',' } else { '-' };
+    let Some((a, b)) = raw.split_once(sep) else {
+        bad();
+    };
+    match (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+        (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => (x, y),
+        _ => bad(),
+    }
+}
+
+/// 按名字取预设，取不到直接退出（CLI 口径：参数错 = 退出码 2）。
+fn load_preset_or_exit(name: &str) -> pace_forge::presets::RoutePreset {
+    let list = pace_forge::presets::load();
+    if let Some(p) = pace_forge::presets::find_by_name(&list, name) {
+        p.clone()
+    } else {
+        eprintln!("没有这个预设：{name}（先 pace-forge preset list 看看）");
+        std::process::exit(2);
+    }
+}
+
+/// `pace-forge run --preset <名字>`：参数整份取自预设。
+///
+/// 预设存的是配速区间而不是时长，这里取区间中值折算时长（与网页「自动时长」
+/// 同口径）；跑法 4 走户外跑链路。
+fn do_run_preset(preset: &pace_forge::presets::RoutePreset, yes: bool) {
+    let pace = f64::midpoint(preset.pace_min, preset.pace_max);
+    let dur_min = (preset.distance * pace * 60.0).round() / 60.0;
+    println!(
+        "预设「{}」：{:.2} km / {:.1} 分钟 / {} / {} 个手绘点",
+        preset.name,
+        preset.distance,
+        dur_min,
+        preset.mode,
+        preset.custom_path.len()
+    );
+    let free_sport = (preset.sport_type == 4).then_some(4);
+    run_with_preset(
+        preset.distance,
+        dur_min,
+        None,
+        yes,
+        free_sport,
+        Some(preset),
+    );
+}
+
+fn do_backup(rest: &[String]) {
+    use pace_forge::backup;
+    let sub = rest.first().map_or("", std::string::String::as_str);
+    match sub {
+        "export" => {
+            let Some(path) = rest.get(1) else {
+                eprintln!("用法: pace-forge backup export <文件>");
+                std::process::exit(2);
+            };
+            let pass = read_passphrase();
+            match backup::export(&pass) {
+                Ok(text) => match std::fs::write(path, text) {
+                    Ok(()) => println!("已导出迁移包: {path}"),
+                    Err(e) => {
+                        eprintln!("写文件失败 {path}: {e}");
+                        std::process::exit(1);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("导出失败: {}", e.message());
+                    std::process::exit(1);
+                }
+            }
+        }
+        "import" => {
+            let Some(path) = rest.get(1) else {
+                eprintln!("用法: pace-forge backup import <文件> [--overwrite]");
+                std::process::exit(2);
+            };
+            let overwrite = rest.iter().any(|a| a == "--overwrite");
+            let content = match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("读文件失败 {path}: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let pass = read_passphrase();
+            match backup::import(&content, &pass, overwrite) {
+                Ok(r) => {
+                    println!(
+                        "已导入：设备号 {} 个 / 机型 {} 个 / 账号 {} 个 / 禁区 {} 块 / 预设 {} 条",
+                        r.device_ids, r.device_models, r.accounts, r.blockers, r.presets
+                    );
+                    if r.accounts > 0 {
+                        println!("账号密码已用本机密钥重新加密，可以直接登录。");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("导入失败: {}", e.message());
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => {
+            eprintln!("用法: pace-forge backup export|import <文件>");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// 读迁移包口令：`PACE_BACKUP_PASS` 优先，否则提示后从 stdin 读一行。
+fn read_passphrase() -> String {
+    if let Ok(v) = std::env::var("PACE_BACKUP_PASS")
+        && !v.is_empty()
+    {
+        return v;
+    }
+    eprint!("迁移包口令（至少 6 位，输入会回显）: ");
+    let mut line = std::string::String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        std::process::exit(1);
+    }
+    line.trim_end_matches(['\r', '\n']).to_string()
+}
+
+fn do_schedule(rest: &[String]) {
+    use pace_forge::web::schedule;
+    let sub = rest.first().map_or("show", std::string::String::as_str);
+    match sub {
+        "show" => match schedule::load_config() {
+            Ok(cfg) => {
+                println!(
+                    "间隔 {} 分钟 / 宽限 {} 分钟 / 干跑 {}",
+                    cfg.gap_min,
+                    cfg.grace_min,
+                    if cfg.dry_run { "是" } else { "否" }
+                );
+                println!("计划文件: {}", schedule::config_path().display());
+                if cfg.plans.is_empty() {
+                    println!("（没有计划）");
+                    return;
+                }
+                let state = schedule::load_state().unwrap_or_default();
+                let today = schedule::today_key(now_ms());
+                println!(
+                    "{:<14} {:<6} {:<8} {:<4} 今日",
+                    "账号", "槽位", "星期", "启用"
+                );
+                for p in &cfg.plans {
+                    let status = state
+                        .days
+                        .get(&today)
+                        .and_then(|m| m.get(&p.uid))
+                        .map_or_else(|| "待执行".to_string(), |e| e.status.clone());
+                    println!(
+                        "{:<14} {:<6} {:<8} {:<4} {}",
+                        p.uid,
+                        p.slot,
+                        p.days_of_week,
+                        if p.enabled { "是" } else { "否" },
+                        status
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("读取计划失败: {e}");
+                std::process::exit(exit_code_for(&e));
+            }
+        },
+        "import" => {
+            // `--file` 出现但缺值（或下一个是别的 flag）时直接报错，
+            // 不能静默回退去读系统 crontab，否则可能导入错来源。
+            let Ok(file) = strict_flag_value(rest, "--file") else {
+                eprintln!("--file 需要一个路径参数");
+                std::process::exit(2);
+            };
+            let replace = rest.iter().any(|a| a == "--replace");
+            let text = match file {
+                Some(path) => match std::fs::read_to_string(&path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("读 {path} 失败: {e}");
+                        std::process::exit(2);
+                    }
+                },
+                None => match crontab_text() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                },
+            };
+            let report = schedule::import_crontab_report(&text);
+            for w in &report.warnings {
+                eprintln!("! {w}");
+            }
+            if report.plans.is_empty() {
+                eprintln!("没有可导入的 run-web.sh 行，计划未改动");
+                std::process::exit(1);
+            }
+            let mut cfg = if replace {
+                schedule::ScheduleConfig::default()
+            } else {
+                match schedule::load_config() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("读取计划失败: {e}");
+                        std::process::exit(exit_code_for(&e));
+                    }
+                }
+            };
+            let mut added = 0usize;
+            let mut kept = 0usize;
+            for plan in report.plans {
+                if !replace && cfg.plans.iter().any(|p| p.uid == plan.uid) {
+                    // 已存在的账号保留用户调过的槽位/区间/启用状态，不被导入草稿覆盖。
+                    kept += 1;
+                    println!("= {} 已存在，保留当前计划", plan.uid);
+                    continue;
+                }
+                println!(
+                    "+ {} → {}（{}，默认停用）",
+                    plan.uid, plan.slot, plan.days_of_week
+                );
+                cfg.plans.retain(|p| p.uid != plan.uid);
+                cfg.plans.push(plan);
+                added += 1;
+            }
+            if added == 0 {
+                println!("没有新增计划，文件未改动");
+                return;
+            }
+            if let Err(e) = schedule::save_config(&cfg) {
+                eprintln!("保存计划失败: {e}");
+                std::process::exit(exit_code_for(&e));
+            }
+            println!(
+                "已写入 {}（新增 {added} 条，保留已有 {kept} 条，共 {} 条）",
+                schedule::config_path().display(),
+                cfg.plans.len()
+            );
+            println!(
+                "距离与时长已按中心值展开成区间（±{:.0}% / ±{:.0}%），均值不变",
+                schedule::IMPORT_DISTANCE_SPREAD * 100.0,
+                schedule::IMPORT_DURATION_SPREAD * 100.0
+            );
+            println!(
+                "导入的计划默认停用：请先核对槽位、星期与门槛，建议先开「干跑」对照，确认后再启用"
+            );
+            println!("确认内置调度正常后再删除系统 crontab，避免两边同时提交");
+            println!("首批记录如需更贴近本人历史，可在控制台按账号重新采样");
+            println!("Web 控制台重启后按新计划调度");
+        }
+        "spread" => {
+            let gap = flag_int(rest, "--gap", schedule::GAP_MIN_DEFAULT);
+            let start = match strict_flag_value(rest, "--start") {
+                Ok(None) => None,
+                Ok(Some(raw)) => {
+                    let Some(m) = schedule::parse_hms_minutes(&raw) else {
+                        eprintln!("参数错误：--start 的值「{raw}」不是 HH:MM");
+                        std::process::exit(2);
+                    };
+                    Some(m)
+                }
+                Err(()) => {
+                    eprintln!("参数错误：--start 后面要跟 HH:MM");
+                    std::process::exit(2);
+                }
+            };
+            let default_window = schedule::Window {
+                start_min: 6 * 60 + 30,
+                end_min: 22 * 60,
+            };
+            let window = match strict_flag_value(rest, "--window") {
+                Ok(None) => default_window,
+                Ok(Some(raw)) => {
+                    let Some(w) = parse_window(&raw) else {
+                        eprintln!("参数错误：--window 的值「{raw}」应为 HH:MM-HH:MM");
+                        std::process::exit(2);
+                    };
+                    w
+                }
+                Err(()) => {
+                    eprintln!("参数错误：--window 后面要跟 HH:MM-HH:MM");
+                    std::process::exit(2);
+                }
+            };
+            let cfg = match schedule::load_config() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("读取计划失败: {e}");
+                    std::process::exit(exit_code_for(&e));
+                }
+            };
+            if !cfg.plans.iter().any(|p| p.enabled) {
+                println!("（没有启用的计划）");
+                return;
+            }
+            // 命令行拿不到学校窗口，统一用 --window 给出的那一个。
+            let windows: std::collections::HashMap<String, Option<schedule::Window>> = cfg
+                .plans
+                .iter()
+                .map(|p| (p.uid.clone(), Some(window)))
+                .collect();
+            let start = start.or_else(|| schedule::default_spread_start(&cfg, &windows));
+            let (common, out) = schedule::plan_spread(&cfg, &windows, gap, start);
+            println!(
+                "窗口 {}–{}，起始 {}，间隔 {} 分钟，本次排入 {} 个（时段容量 {}；贪心预览，可手动调整）",
+                schedule::fmt_min(common.start_min),
+                schedule::fmt_min(common.end_min),
+                start.map_or_else(|| "自动".to_string(), schedule::fmt_min),
+                gap.max(1),
+                out.placed.len(),
+                out.capacity
+            );
+            for p in &out.placed {
+                println!("  {} → {}", p.uid, schedule::fmt_min(p.slot));
+            }
+            for d in &out.dropped {
+                println!("  {} 排不下：{}", d.uid, d.reason);
+            }
+        }
+        other => {
+            eprintln!("未知子命令: {other}\n用法: pace-forge schedule [show|import|spread] [选项]");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// 解析 `HH:MM-HH:MM` 窗口。
+fn parse_window(raw: &str) -> Option<pace_forge::web::schedule::Window> {
+    let (a, b) = raw.split_once('-')?;
+    Some(pace_forge::web::schedule::Window {
+        start_min: pace_forge::web::schedule::parse_hms_minutes(a)?,
+        end_min: pace_forge::web::schedule::parse_hms_minutes(b)?,
+    })
+}
+
+/// 取 `--name <值>` 参数，并区分「flag 没出现」(`Ok(None)`) 与「出现了却没值」
+/// (`Err(())`)；下一个参数是另一个 flag 时也视为缺值，避免把 `--replace` 当路径。
+fn strict_flag_value(args: &[String], name: &str) -> Result<Option<String>, ()> {
+    let Some(i) = args.iter().position(|a| a == name) else {
+        return Ok(None);
+    };
+    match args.get(i + 1) {
+        Some(v) if !v.starts_with('-') => Ok(Some(v.clone())),
+        _ => Err(()),
+    }
+}
+
+/// 读系统 crontab；没有 `crontab` 命令时给出可操作的提示。
+fn crontab_text() -> Result<String, String> {
+    let out = std::process::Command::new("crontab")
+        .arg("-l")
+        .output()
+        .map_err(|e| format!("执行 crontab -l 失败: {e}；可用 --file 指定已导出的 crontab"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "crontab -l 失败: {}；可用 --file 指定已导出的 crontab",
+            err.trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1241,13 +1957,14 @@ fn do_cheat() {
         eprintln!("未登录：先执行 `pace-forge web` 在网页里登录一次");
         std::process::exit(EXIT_AUTH);
     }
-    let client =
-        pace_forge::api::client::Client::new(pace_forge::api::client::DeviceProfile::default())
-            .with_credentials(pace_forge::api::client::Credentials {
-                uid: Some(sess.uid.clone()),
-                token: Some(sess.token.clone()),
-                unid: Some(sess.unid.clone()),
-            });
+    let client = pace_forge::api::client::Client::new(
+        pace_forge::api::client::DeviceProfile::for_account(&sess.username),
+    )
+    .with_credentials(pace_forge::api::client::Credentials {
+        uid: Some(sess.uid.clone()),
+        token: Some(sess.token.clone()),
+        unid: Some(sess.unid.clone()),
+    });
     let mut last = String::new();
     match pace_forge::api::cheat::query(&client, 1, &mut |l| {
         last = l.to_string();
@@ -1277,13 +1994,14 @@ fn show_semester() {
         eprintln!("未登录：先执行 `pace-forge web` 在网页里登录一次");
         std::process::exit(EXIT_AUTH);
     }
-    let client =
-        pace_forge::api::client::Client::new(pace_forge::api::client::DeviceProfile::default())
-            .with_credentials(pace_forge::api::client::Credentials {
-                uid: Some(sess.uid.clone()),
-                token: Some(sess.token.clone()),
-                unid: Some(sess.unid.clone()),
-            });
+    let client = pace_forge::api::client::Client::new(
+        pace_forge::api::client::DeviceProfile::for_account(&sess.username),
+    )
+    .with_credentials(pace_forge::api::client::Credentials {
+        uid: Some(sess.uid.clone()),
+        token: Some(sess.token.clone()),
+        unid: Some(sess.unid.clone()),
+    });
 
     let goal = semester::fetch_goal(&client, 1);
     match semester::fetch_summary(&client) {
@@ -1359,6 +2077,19 @@ fn run_with_start(
     yes: bool,
     free_sport: Option<i32>,
 ) {
+    run_with_preset(dist_km, dur_min, start_at, yes, free_sport, None);
+}
+
+/// 同 [`run_with_start`]，但可以带一份预设：手绘轨迹、是否优先走道路、操场开关
+/// 与海拔区间都从预设里取；距离/时长仍用调用方给的（补跑路径会覆盖它们）。
+fn run_with_preset(
+    dist_km: f64,
+    dur_min: f64,
+    start_at: Option<i64>,
+    yes: bool,
+    free_sport: Option<i32>,
+    preset: Option<&pace_forge::presets::RoutePreset>,
+) {
     use pace_forge::api::{flow, session};
 
     let sess = session::load_session();
@@ -1366,13 +2097,14 @@ fn run_with_start(
         eprintln!("未登录：先执行 `pace-forge web` 在网页里登录一次");
         std::process::exit(EXIT_AUTH);
     }
-    let client =
-        pace_forge::api::client::Client::new(pace_forge::api::client::DeviceProfile::default())
-            .with_credentials(pace_forge::api::client::Credentials {
-                uid: Some(sess.uid.clone()),
-                token: Some(sess.token.clone()),
-                unid: Some(sess.unid.clone()),
-            });
+    let client = pace_forge::api::client::Client::new(
+        pace_forge::api::client::DeviceProfile::for_account(&sess.username),
+    )
+    .with_credentials(pace_forge::api::client::Credentials {
+        uid: Some(sess.uid.clone()),
+        token: Some(sess.token.clone()),
+        unid: Some(sess.unid.clone()),
+    });
 
     // 中心点同样必须从真实围栏反推，不能用默认的 (0,0)。
     // PACE_CENTER_LAT / PACE_CENTER_LNG 显式给了锚点就优先用（自由跑换城市跑、
@@ -1398,7 +2130,15 @@ fn run_with_start(
         distance_m: dist_km * 1000.0,
         duration_sec: (dur_min * 60.0).round() as i64,
         start_at_ms: start_at,
-        custom_path: None,
+        // 预设按 GCJ-02 存，RunParams 的手绘轨迹要 BD-09。
+        custom_path: preset.and_then(|p| {
+            (!p.custom_path.is_empty()).then(|| {
+                p.custom_path
+                    .iter()
+                    .map(|[lat, lng]| pace_forge::api::coord::gcj02_to_bd09(*lat, *lng))
+                    .collect()
+            })
+        }),
         sport_type: free_sport.unwrap_or(1),
         free_run: free_sport.is_some(),
         // 户外跑没有服务端时间窗口；记分跑(runMode=1)有，脚本跑容易被 11016 挡掉。
@@ -1409,7 +2149,14 @@ fn run_with_start(
             cfg.run.run_mode
         },
         sample_step_m: cfg.run.step_m,
-        prefer_stadium: cfg.run.prefer_stadium,
+        prefer_stadium: preset.map_or(cfg.run.prefer_stadium, |p| {
+            p.mode == "stadium" || p.mode == "stadium_spatial"
+        }),
+        prefer_roads: preset.is_none_or(|p| !p.no_roads),
+        alt_range: preset.and_then(|p| match (p.alt_min, p.alt_max) {
+            (Some(lo), Some(hi)) => Some((lo, hi)),
+            _ => None,
+        }),
         ..Default::default()
     };
 
@@ -1585,12 +2332,14 @@ fn ai_client() -> pace_forge::api::client::Client {
         eprintln!("未登录：先执行 `pace-forge web` 在网页里登录一次");
         std::process::exit(EXIT_AUTH);
     }
-    pace_forge::api::client::Client::new(pace_forge::api::client::DeviceProfile::default())
-        .with_credentials(pace_forge::api::client::Credentials {
-            uid: Some(sess.uid.clone()),
-            token: Some(sess.token.clone()),
-            unid: Some(sess.unid.clone()),
-        })
+    pace_forge::api::client::Client::new(pace_forge::api::client::DeviceProfile::for_account(
+        &sess.username,
+    ))
+    .with_credentials(pace_forge::api::client::Credentials {
+        uid: Some(sess.uid.clone()),
+        token: Some(sess.token.clone()),
+        unid: Some(sess.unid.clone()),
+    })
 }
 
 fn do_ai_list() {

@@ -460,7 +460,7 @@ mod tests {
         #[cfg(windows)]
         let raw = {
             use std::os::windows::ffi::OsStringExt;
-            OsString::from_wide(&[b'C' as u16, b':' as u16, b'\\' as u16, 0xd800])
+            OsString::from_wide(&[u16::from(b'C'), u16::from(b':'), u16::from(b'\\'), 0xd800])
         };
 
         assert!(raw.to_str().is_none());
