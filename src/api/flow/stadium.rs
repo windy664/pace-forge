@@ -290,12 +290,15 @@ fn snap_oval_to_checkpoints(
 ///
 /// 只在用户明确选了操场时调用。识别失败（瓦片不可用、画面里没有椭圆环、
 /// 识别出的形状放不下打卡点）返回 `None`，调用方回退到打卡点几何反推。
+///
+/// `spatial` 为真表示空间环序模式：椭圆按打卡点的物理角序经过各点，不再
+/// 要求「首次经过顺序 == 服务端数组序」；按点位序模式仍走那道顺序闸。
 pub(super) fn satellite_stadium_track(
     cps: &[Checkpoint],
-    fence: &[(f64, f64)],
     distance_m: f64,
     sample_step_m: f64,
     seed: u64,
+    spatial: bool,
     log: &mut Log,
 ) -> Option<Vec<(f64, f64)>> {
     if cps.len() < 3 {
@@ -368,10 +371,12 @@ pub(super) fn satellite_stadium_track(
     snap_oval_to_checkpoints(&mut pts, cps, sample_step_m, log);
 
     if !stadium_cp_fits(&pts, cps, log) {
-        return stadium_loop_track(cps, fence, distance_m, sample_step_m, seed, log);
+        return None;
     }
-    if !stadium_point_order_ok(&pts, cps, STADIUM_ORDER_RADIUS_OVAL_M, log) {
-        return stadium_loop_track(cps, fence, distance_m, sample_step_m, seed, log);
+    // 按点位序模式还要求沿椭圆顺时针/逆时针首次经过的顺序与服务端数组序一致；
+    // 空间环序模式按打卡点的物理角序走，椭圆天然就是这个顺序，不必再比对数组序。
+    if !spatial && !stadium_point_order_ok(&pts, cps, STADIUM_ORDER_RADIUS_OVAL_M, log) {
+        return None;
     }
     Some(pts)
 }

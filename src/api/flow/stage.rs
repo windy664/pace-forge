@@ -339,14 +339,27 @@ pub(super) fn plan_stage(
         // 顺序闸已经下沉到 try_stadium_track 的两个分支里（椭圆用 20m、
         // 样条环用 10m，半径不同），这里不再用统一半径复查一遍。
         let got = if spatial_order {
-            stadium_spatial_track(&cps, &fence_ring, p.distance_m, p.sample_step_m, seed0, log)
+            // 空间环序也先试卫星椭圆：多数校园的打卡点数组序不是沿跑道环绕
+            // 的，按点位序铺椭圆必然被判逆序、退回样条环；空间环序不依赖
+            // 数组序，正好用得上识别出的跑道尺寸。识别不到再退回样条闭环。
+            satellite_stadium_track(&cps, p.distance_m, p.sample_step_m, seed0, true, log).or_else(
+                || {
+                    stadium_spatial_track(
+                        &cps,
+                        &fence_ring,
+                        p.distance_m,
+                        p.sample_step_m,
+                        seed0,
+                        log,
+                    )
+                },
+            )
         } else {
-            // 优先用卫星影像量跑道外沿；识别不到或放不下打卡点时再按
-            // 打卡点几何反推，两条路都不成才会退回路线规划。
-            satellite_stadium_track(&cps, &fence_ring, p.distance_m, p.sample_step_m, seed0, log)
-                .or_else(|| {
-                    try_stadium_track(&cps, &fence_ring, p.distance_m, p.sample_step_m, seed0, log)
-                })
+            // 优先用卫星影像量跑道外沿；识别不到、放不下打卡点或首次经过
+            // 顺序与数组序不一致时，再按打卡点几何反推。
+            satellite_stadium_track(&cps, p.distance_m, p.sample_step_m, seed0, false, log).or_else(
+                || try_stadium_track(&cps, &fence_ring, p.distance_m, p.sample_step_m, seed0, log),
+            )
         };
         if spatial_order && got.is_none() {
             return Err(ErrorKind::fence(
