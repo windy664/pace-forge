@@ -171,9 +171,6 @@ fn fit_oval(img: &RgbImage, mpp: f64) -> Option<FitPx> {
     // 1200 m² 以上，这个门槛只用来排掉零星红点。
     let min_px = (400.0 / (mpp * mpp)).ceil() as usize;
     let components = components(&mask, w, h, min_px);
-    if components.is_empty() {
-        return None;
-    }
 
     let (cx0, cy0) = (w as f64 / 2.0, h as f64 / 2.0);
     let mut best: Option<(f64, FitPx)> = None;
@@ -186,7 +183,197 @@ fn fit_oval(img: &RgbImage, mpp: f64) -> Option<FitPx> {
             best = Some((d, fit));
         }
     }
-    best.map(|(_, fit)| fit)
+    if let Some((_, fit)) = best {
+        return Some(fit);
+    }
+
+    // 铺装色环拼不出整圈时，退一步从内场反推：跑道里圈就是内场的外沿。
+    // 暗红/褐色铺装被树荫、看台阴影挡掉一半时，整圈拟合必然失败，而内场
+    // 是一大块均匀低饱和区域，量它的椭圆再外扩铺装宽度更稳。
+    fit_infield(img, mpp)
+}
+
+/// 内场草地/球场色：灰度绿，低饱和，亮度居中。
+///
+/// 需要和鲜绿的树冠区分开：树冠 `G-R` 常大于 25、饱和度高；内场是灰绿，
+/// `|G-R|` 很小、饱和度低。跑道铺装是暖色（R 明显高于 G/B），也不会被判成内场。
+fn is_infield_color(r: u8, g: u8, b: u8) -> bool {
+    let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let sat = max - min;
+    let value = max;
+    g >= r - 4 && g >= b - 6 && g - r <= 18 && (80..=170).contains(&value) && sat <= 34
+}
+
+/// 从内场草地反推跑道椭圆。
+///
+/// 内场区域量出来的是跑道**内沿**；外沿 = 内沿 + 2×铺装宽度。绝大多数校园
+/// 田径场是标准 400m，内沿短轴约 73m；命中就按标准尺寸画，避免树荫削掉
+/// 长轴两端导致整圈偏短。
+fn fit_infield(img: &RgbImage, mpp: f64) -> Option<FitPx> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let raw: Vec<bool> = img
+        .pixels()
+        .map(|Rgb([r, g, b])| is_infield_color(*r, *g, *b))
+        .collect();
+    let field = close_gaps(&raw, w, h, 2);
+    // 开运算削掉伸进来的树冠/看台支角，否则外框被撑大。
+    let field = open_mask(&field, w, h, 4);
+
+    let min_px = (1500.0 / (mpp * mpp)).ceil() as usize;
+    let components = components(&field, w, h, min_px);
+    let (cx0, cy0) = (w as f64 / 2.0, h as f64 / 2.0);
+    let mut best: Option<(f64, Vec<(usize, usize)>)> = None;
+    for pts in components {
+        let n = pts.len() as f64;
+        let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0usize, usize::MAX, 0usize);
+        for &(y, x) in &pts {
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+        }
+        let (bw, bh) = ((x1 - x0 + 1) as f64, (y1 - y0 + 1) as f64);
+        if n / (bw * bh) < 0.55 {
+            continue; // 太稀疏，不像一整块内场
+        }
+        let ccx = pts.iter().map(|p| p.1 as f64).sum::<f64>() / n;
+        let ccy = pts.iter().map(|p| p.0 as f64).sum::<f64>() / n;
+        let d = (ccx - cx0).hypot(ccy - cy0);
+        if d > 120.0 / mpp {
+            continue; // 离中心太远
+        }
+        if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
+            best = Some((d, pts));
+        }
+    }
+    let (_, pts) = best?;
+
+    let n = pts.len() as f64;
+    let cx = pts.iter().map(|p| p.1 as f64).sum::<f64>() / n;
+    let cy = pts.iter().map(|p| p.0 as f64).sum::<f64>() / n;
+    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+    for &(y, x) in &pts {
+        let dx = x as f64 - cx;
+        let dy = cy - y as f64;
+        sxx += dx * dx;
+        syy += dy * dy;
+        sxy += dx * dy;
+    }
+    let mut heading = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+    let ux0 = (heading.cos(), heading.sin());
+    let vx0 = (-heading.sin(), heading.cos());
+    let (mut l1, mut l2) = project_extents(&pts, cx, cy, ux0, vx0);
+    if l2 > l1 {
+        std::mem::swap(&mut l1, &mut l2);
+        heading += std::f64::consts::FRAC_PI_2;
+    }
+    if heading > std::f64::consts::FRAC_PI_2 {
+        heading -= std::f64::consts::PI;
+    } else if heading <= -std::f64::consts::FRAC_PI_2 {
+        heading += std::f64::consts::PI;
+    }
+    let ux = (heading.cos(), heading.sin());
+    let vx = (-heading.sin(), heading.cos());
+
+    let inner_major = l1 * mpp;
+    let inner_minor = l2 * mpp;
+    if !(110.0..=180.0).contains(&inner_major) || !(50.0..=95.0).contains(&inner_minor) {
+        return None;
+    }
+    let ratio = inner_major / inner_minor.max(1e-6);
+    if !(1.5..=2.7).contains(&ratio) {
+        return None;
+    }
+    // 内场外面必须真的有一圈跑道铺装：中线圆环上暖色（R-B 偏大）像素占比够高，
+    // 才认作「被跑道围住的内场」，否则只是一块普通草地。
+    let width = 9.76; // 8 道 × 1.22m
+    let a_in = l1 / 2.0;
+    let b_in = l2 / 2.0;
+    let a_mid = a_in + width / 2.0 / mpp;
+    let b_mid = b_in + width / 2.0 / mpp;
+    let warm = track_ring_warm_fraction(img, cx, cy, a_mid, b_mid, ux, vx);
+    if warm < 0.35 {
+        return None;
+    }
+
+    // 标准 400m 内沿约 157×73m。树荫常削掉长轴端头，所以用短轴（73m）判定，
+    // 命中就按标准尺寸给，长轴按标准补全。
+    if (66.0..=80.0).contains(&inner_minor) && (135.0..=172.0).contains(&inner_major) {
+        return Some(FitPx {
+            center_x: cx,
+            center_y: cy,
+            heading,
+            major_m: 177.0,
+            minor_m: 92.5,
+            width_m: 9.76,
+            straight_m: 84.39,
+            radius_m: 36.8,
+        });
+    }
+
+    let outer_major = inner_major + 2.0 * width;
+    let outer_minor = inner_minor + 2.0 * width;
+    let (straight, radius) = oval_params(outer_major, outer_minor, width);
+    Some(FitPx {
+        center_x: cx,
+        center_y: cy,
+        heading,
+        major_m: outer_major,
+        minor_m: outer_minor,
+        width_m: width,
+        straight_m: straight,
+        radius_m: radius,
+    })
+}
+
+/// 沿给定椭圆（内场中线）采样 72 点，统计落点附近暖色（跑道铺装）像素的比例。
+fn track_ring_warm_fraction(
+    img: &RgbImage,
+    cx: f64,
+    cy: f64,
+    a: f64,
+    b: f64,
+    ux: (f64, f64),
+    vx: (f64, f64),
+) -> f64 {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let mut hit = 0usize;
+    let mut tot = 0usize;
+    for k in 0..72 {
+        let t = std::f64::consts::TAU * f64::from(k) / 72.0;
+        let (dx, dy) = (a * t.cos(), b * t.sin());
+        let x = cx + dx * ux.0 + dy * vx.0;
+        let y = cy + dx * ux.1 + dy * vx.1;
+        let (xi, yi) = (x.round() as isize, y.round() as isize);
+        if xi < 0 || yi < 0 || xi >= w as isize || yi >= h as isize {
+            continue;
+        }
+        tot += 1;
+        let mut ok = false;
+        'scan: for oy in -4i32..=4 {
+            for ox in -4i32..=4 {
+                let (yy, xx) = (yi + oy as isize, xi + ox as isize);
+                if yy < 0 || xx < 0 || yy >= h as isize || xx >= w as isize {
+                    continue;
+                }
+                let Rgb([r, g, b]) = *img.get_pixel(xx as u32, yy as u32);
+                let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+                if r - b >= 10 && r >= 80 && g <= 190 {
+                    ok = true;
+                    break 'scan;
+                }
+            }
+        }
+        if ok {
+            hit += 1;
+        }
+    }
+    if tot == 0 {
+        return 0.0;
+    }
+    hit as f64 / tot as f64
 }
 
 /// 环形跑道的颜色掩膜：红色或蓝色铺装，要求饱和度足够。
@@ -217,6 +404,19 @@ fn close_gaps(src: &[bool], w: usize, h: usize, radius: usize) -> Vec<bool> {
     }
     for _ in 0..radius {
         cur = morph(&cur, w, h, false);
+    }
+    cur
+}
+
+/// 开运算（先腐蚀后膨胀），半径可调。用来削掉连在内场上的树冠、看台角，
+/// 避免把外框撑大。
+fn open_mask(src: &[bool], w: usize, h: usize, radius: usize) -> Vec<bool> {
+    let mut cur = src.to_vec();
+    for _ in 0..radius {
+        cur = morph(&cur, w, h, false);
+    }
+    for _ in 0..radius {
+        cur = morph(&cur, w, h, true);
     }
     cur
 }
@@ -716,5 +916,67 @@ mod tests {
         let (s, r) = oval_params(161.0, 98.0, 10.0);
         assert!((s - 63.0).abs() < 1.0, "直道 {s}");
         assert!((r - 39.3).abs() < 1.0, "半径 {r}");
+    }
+
+    /// 暗红铺装（饱和度不够、过不了 `is_track_color`）时，靠内场草地反推：
+    /// 内场短轴 ≈ 73m、长轴够长 → 按标准 400m 给参数。
+    #[test]
+    fn infield_fallback_recognizes_standard_track() {
+        let (w, h) = (640u32, 640u32);
+        let mpp = 0.5;
+        let mut img = RgbImage::new(w, h);
+        let (cx, cy) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
+        // 内场：标准 400m 内沿约 157×73m，这里取 143×71m（树荫会削短长轴）。
+        let a_in = 143.0 / 2.0 / mpp;
+        let b_in = 71.0 / 2.0 / mpp;
+        let t = 9.76 / mpp; // 8 道铺装宽度
+        for y in 0..h {
+            for x in 0..w {
+                let dx = f64::from(x) - cx;
+                let dy = cy - f64::from(y);
+                let q_in = (dx / a_in).hypot(dy / b_in);
+                let q_out = (dx / (a_in + t)).hypot(dy / (b_in + t));
+                // 跑道铺装用低饱和暗红（过不了 is_track_color 的饱和门槛）。
+                let px = if q_in < 1.0 {
+                    Rgb([102, 116, 110])
+                } else if q_out <= 1.0 {
+                    Rgb([132, 110, 104])
+                } else {
+                    Rgb([70, 70, 70])
+                };
+                img.put_pixel(x, y, px);
+            }
+        }
+        let fit = fit_oval(&img, mpp).expect("内场反推应识别出跑道");
+        assert!((fit.major_m - 177.0).abs() < 1.0, "长轴 {}", fit.major_m);
+        assert!((fit.minor_m - 92.5).abs() < 1.0, "短轴 {}", fit.minor_m);
+        assert!(
+            (fit.straight_m - 84.39).abs() < 1.0,
+            "直道 {}",
+            fit.straight_m
+        );
+        assert!((fit.radius_m - 36.8).abs() < 1.0, "半径 {}", fit.radius_m);
+    }
+
+    /// 只有一块草地、外面没有跑道铺装时，内场反推不能误判成跑道。
+    #[test]
+    fn infield_fallback_rejects_plain_field() {
+        let (w, h) = (640u32, 640u32);
+        let mut img = RgbImage::new(w, h);
+        let (cx, cy) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
+        let (a, b) = (143.0, 71.0);
+        for y in 0..h {
+            for x in 0..w {
+                let dx = f64::from(x) - cx;
+                let dy = cy - f64::from(y);
+                let px = if (dx / a).hypot(dy / b) < 1.0 {
+                    Rgb([102, 116, 110])
+                } else {
+                    Rgb([70, 70, 70])
+                };
+                img.put_pixel(x, y, px);
+            }
+        }
+        assert!(fit_oval(&img, 0.5).is_none());
     }
 }
